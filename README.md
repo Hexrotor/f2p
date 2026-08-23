@@ -44,9 +44,9 @@ This program follows a Client/Server architecture. The server and backend servic
 - Custom NAT4 Hole Punching: When libp2p's built-in DCUtR fails to upgrade a relay connection to direct, F2P falls back to its own UDP hole punching implementation. It uses STUN to detect NAT type, then chooses an appropriate strategy:
   - **Cone-to-Cone**: Both sides send to each other's known public endpoint.
   - **Symmetric-to-Cone (birthday attack)**: The Symmetric side opens many sockets; the Cone side sends to random ports; any match yields a punched path.
-  - **Easy Symmetric-to-Easy Symmetric**: Uses port prediction for NATs with sequential port allocation.
+  - **Easy Symmetric-to-Easy Symmetric**: Both sides open a socket array and exchange the fresh STUN-observed mapping windows over the relay, then aim at each other's window — no single-point prediction.
 
-  Once punched, a direct QUIC connection is established over the UDP socket for all subsequent data transfer. Custom STUN servers can be specified via `stun_servers` under `[common]` in the config file.
+  NAT type and the socket window are exchanged over a compact binary signaling codec (16-30 bytes per message, far below relay traffic limits). Once punched, a direct QUIC connection is established over the UDP socket for all subsequent data transfer. Custom STUN servers can be specified via `stun_servers` under `[common]` in the config file.
 - Current Limitation: If the server has no public IPv4 and also cannot be reached via IPv6 or hole punching, the connection fails. libp2p relays impose a total traffic limit with high latency, so this project does not use relay for data transfer.
 
 ## Command Line
@@ -104,7 +104,7 @@ compress = false          # Override compression at service level
 enabled = false
 
 [common]
-protocol = "/f2p-forward/0.0.2" # libp2p protocol, MUST match between server and client
+protocol = "f2p-forward/0.2.0" # libp2p protocol, MUST match between server and client
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
 zstd_level = 20           # 1-20: higher = better compression + higher CPU
@@ -138,7 +138,7 @@ password = "123"
 enabled = false
 
 [common]
-protocol = "/f2p-forward/0.0.2" # libp2p protocol, MUST match between server and client
+protocol = "f2p-forward/0.2.0" # libp2p protocol, MUST match between server and client
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
 zstd_level = 20           # 1-20: higher = better compression + higher CPU

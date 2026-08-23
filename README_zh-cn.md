@@ -42,9 +42,9 @@ F2P 是一个基于 libp2p 的远程端口转发程序，支持 TCP+UDP，使用
 - 自定义 NAT4 打洞：当 libp2p 内置的 DCUtR 无法将中继连接升级为直连时，F2P 会回退到自己实现的 UDP 打洞。通过 STUN 检测 NAT 类型，然后选择合适的打洞策略：
   - **Cone-to-Cone**：双方互相发送到对方已知的公网地址。
   - **Symmetric-to-Cone（生日攻击）**：Symmetric 端开启大量 socket；Cone 端向随机端口发送；任何匹配即打通。
-  - **Easy Symmetric-to-Easy Symmetric**：对端口递增/递减分配的 NAT 使用端口预测。
+  - **Easy Symmetric-to-Easy Symmetric**：双方各自开启一组 socket，通过中继实时交换 STUN 观测到的映射端口窗口，然后互相瞄准对方的窗口发送——不再依赖单点预测。
 
-  打洞成功后，在 UDP socket 上建立 QUIC 直连用于后续所有数据传输。可在配置文件 `[common]` 下通过 `stun_servers` 指定自定义 STUN 服务器。
+  NAT 类型与 socket 窗口通过紧凑的二进制信令交换（单条 16~30 字节，远低于中继流量限制）。打洞成功后，在 UDP socket 上建立 QUIC 直连用于后续所有数据传输。可在配置文件 `[common]` 下通过 `stun_servers` 指定自定义 STUN 服务器。
 - 目前的局限：若服务端既没有公网 IPv4，也不能通过 IPv6 或打洞实现直连，则最终连接会失败。libp2p 中继有总流量限制且延迟高，本项目不使用中继进行数据传输。
 
 ## 命令参数
@@ -102,7 +102,7 @@ compress = false          # 单服务压缩选项可覆盖
 enabled = false
 
 [common]
-protocol = "/f2p-forward/0.0.2" # libp2p 提供的协议功能，用于区分服务。确保服务器与客户端保持一致。
+protocol = "f2p-forward/0.2.0" # libp2p 提供的协议功能，用于区分服务。确保服务器与客户端保持一致。
 # libp2p multiaddr 监听地址，按需改动，端口 0 表示随机
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
@@ -137,7 +137,7 @@ password = "123"
 enabled = false
 
 [common]
-protocol = "/f2p-forward/0.0.2" # libp2p 提供的协议功能，用于区分服务。确保服务器与客户端保持一致。
+protocol = "f2p-forward/0.2.0" # libp2p 提供的协议功能，用于区分服务。确保服务器与客户端保持一致。
 # libp2p multiaddr 监听地址，按需改动，端口 0 表示随机
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
