@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Hexrotor/f2p/internal/logger"
 	"golang.org/x/term"
 )
 
@@ -28,6 +29,10 @@ func AskPassword(prompt string) (string, error) {
 		return strings.TrimSpace(line), nil
 	}
 
+	// Pause the log sink while reading so background logs don't interleave
+	// with the prompt. Restore unconditionally on every exit path.
+	logger.SuspendSink()
+
 	oldState, _ := term.GetState(fd)
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
@@ -42,20 +47,24 @@ func AskPassword(prompt string) (string, error) {
 	fmt.Print(prompt)
 	go func() { b, e := term.ReadPassword(fd); resCh <- result{b, e} }()
 
+	var pwd []byte
+	var rerr error
 	select {
 	case r := <-resCh:
 		fmt.Println()
-		if r.err != nil {
-			return "", r.err
-		}
-		return string(r.pwd), nil
+		pwd, rerr = r.pwd, r.err
 	case <-sigChan:
 		if oldState != nil {
 			_ = term.Restore(fd, oldState)
 		}
 		fmt.Println()
-		return "", ErrPasswordInterrupted
+		rerr = ErrPasswordInterrupted
 	}
+	logger.ResumeSink()
+	if rerr != nil {
+		return "", rerr
+	}
+	return string(pwd), nil
 }
 
 // AskYesNo prompts for y/n input; terminates the program on Ctrl+C.

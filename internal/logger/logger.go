@@ -7,10 +7,22 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 var logger *slog.Logger
+
+// suspended is set while a password prompt is on screen: log output would
+// interleave with the prompt and break the no-echo read. Handled by the
+// CustomHandler itself so every slog call site is covered.
+var suspended atomic.Bool
+
+// SuspendSink pauses log output (used around interactive prompts).
+func SuspendSink() { suspended.Store(true) }
+
+// ResumeSink restores log output.
+func ResumeSink() { suspended.Store(false) }
 
 type CustomHandler struct {
 	level slog.Level
@@ -42,6 +54,11 @@ func (h *CustomHandler) Enabled(_ context.Context, level slog.Level) bool {
 }
 
 func (h *CustomHandler) Handle(_ context.Context, r slog.Record) error {
+	// While a password prompt is active, drop log lines instead of
+	// interleaving them with the prompt.
+	if suspended.Load() {
+		return nil
+	}
 	// Use configured timezone and show only numeric offset (e.g., +08:00)
 	timeStr := r.Time.In(h.loc).Format("2006-01-02 15:04:05 Z07:00")
 
