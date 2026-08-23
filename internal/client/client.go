@@ -184,7 +184,7 @@ func (c *Client) Start() error {
 
 	bootstrapPeers := dht.GetDefaultBootstrapPeerAddrInfos()
 
-	c.dht, err = dht.New(c.ctx, c.host, dht.BootstrapPeers(bootstrapPeers...))
+	c.dht, err = dht.New(c.host, dht.BootstrapPeers(bootstrapPeers...))
 	if err != nil {
 		return fmt.Errorf("failed to create DHT: %v", err)
 	}
@@ -195,11 +195,16 @@ func (c *Client) Start() error {
 	}
 	c.dht.RefreshRoutingTable()
 
-	for {
-		time.Sleep(time.Second * 5)
-		if len(c.dht.RoutingTable().ListPeers()) > 0 {
+	// Poll for routing table readiness with a tight interval and a bounded
+	// timeout: Bootstrap() is a non-blocking kick-off, so the first check
+	// would otherwise sleep 5s even when the table filled in 200ms.
+	deadline := time.Now().Add(15 * time.Second)
+	for len(c.dht.RoutingTable().ListPeers()) == 0 {
+		if time.Now().After(deadline) {
+			slog.Info("Timeout waiting for DHT routing table, continuing")
 			break
 		}
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	// Detect NAT type in background (non-blocking)

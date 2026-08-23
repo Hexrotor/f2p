@@ -48,22 +48,30 @@ func (a *UDPSocketArray) Close() {
 	}
 }
 
-// PunchSymToCone performs the birthday attack from the Symmetric (client) side
-// toward a Cone (server) peer.
+// PunchSymToCone performs the birthday attack from the Symmetric side toward a
+// Cone peer, using the pre-created socket array (whose fresh base was signaled
+// to the peer, letting it aim at the window).
 //
 // Flow:
-//  1. Client creates N sockets, each sends to server's known public port
-//  2. Server simultaneously sends to random ports on client's public IP
-//  3. Any socket that receives server's packet → punched
-//
-// Uses persistent listener goroutines (one per socket) to avoid race conditions
-// where short-lived listeners can miss incoming packets.
-func punchSymToCone(serverAddr *net.UDPAddr, tid uint32) (*PunchedSocket, error) {
+//  1. Sym side sends from all its sockets to the Cone peer's known public port
+//  2. Cone side sends to the Sym side's socket window (or scans ports for Hard)
+//  3. Any socket that receives the Cone peer's packet → punched
+func punchSymToCone(arr *UDPSocketArray, serverAddr *net.UDPAddr, tid uint32) (*PunchedSocket, error) {
 	slog.Info("Starting SymToCone punch (birthday attack)", "server", serverAddr, "sockets", SymToConeSocketCount)
 
-	arr, err := NewUDPSocketArray(SymToConeSocketCount)
-	if err != nil {
-		return nil, fmt.Errorf("create socket array: %w", err)
+	// The array is normally pre-created by the caller so its fresh base can
+	// be signaled to the Cone peer. Hard Symmetric callers have no window to
+	// signal, so they pass nil — self-create the array (the Cone peer will
+	// scan the full port space, which is the only option for random
+	// mappings).
+	selfCreated := false
+	if arr == nil {
+		var err error
+		arr, err = NewUDPSocketArray(SymToConeSocketCount)
+		if err != nil {
+			return nil, fmt.Errorf("create socket array: %w", err)
+		}
+		selfCreated = true
 	}
 
 	pkt := MakePunchPacket(tid)
@@ -125,22 +133,25 @@ func punchSymToCone(serverAddr *net.UDPAddr, tid uint32) (*PunchedSocket, error)
 	}
 
 	close(stopListening)
-	arr.Close()
+	if selfCreated {
+		arr.Close()
+	}
 	return nil, fmt.Errorf("punch timeout after %v", PunchTimeout)
 }
 
 // PunchConeToSym is the server (Cone) side of SymToCone.
-// It sends packets to random ports on the client's public IP.
-// After detecting a client packet, it sends confirmation packets back to the
-// client's confirmed address so the Sym side can also detect the punch.
+// It sends packets to the client's socket window (Easy Symmetric) or to
+// random ports on the client's public IP (Hard Symmetric). After detecting a
+// client packet, it sends confirmation packets back to the client's confirmed
+// address so the Sym side can also detect the punch.
 //
 // serverSocket is the server's dedicated punch socket (fixed mapped port).
-func punchConeToSym(serverSocket *net.UDPConn, clientIP net.IP, tid uint32) (*PunchedSocket, error) {
-	slog.Info("Starting ConeToSym punch (server side)", "client_ip", clientIP)
+func punchConeToSym(serverSocket *net.UDPConn, clientIP net.IP, tid uint32, peerWindow *PortWindow) (*PunchedSocket, error) {
+	slog.Info("Starting ConeToSym punch (server side)", "client_ip", clientIP, "window", peerWindow)
 
 	pkt := MakePunchPacket(tid)
-	shuffledPorts := generateShuffledPorts()
 	deadline := time.Now().Add(PunchTimeout)
+	var shuffledPorts []int
 	portIdx := 0
 
 	// Listen for incoming punch packets in background
@@ -184,6 +195,18 @@ func punchConeToSym(serverSocket *net.UDPConn, clientIP net.IP, tid uint32) (*Pu
 		}, nil
 	}
 
+	// Aim at the peer's window when known; otherwise fall back to the full
+	// port space (Hard Symmetric — random ports, no window to aim at).
+	if peerWindow != nil && peerWindow.Count > 0 {
+		// Consecutive window, send in order (no shuffle needed).
+		shuffledPorts = make([]int, peerWindow.Count)
+		for i := range shuffledPorts {
+			shuffledPorts[i] = peerWindow.Base + i
+		}
+	} else {
+		shuffledPorts = generateShuffledPorts()
+	}
+
 	for round := 0; round < PunchMaxRounds && time.Now().Before(deadline); round++ {
 		packetsThisRound := randomInt(BirthdayMinPackets, BirthdayMaxPackets)
 		slog.Debug("Server punch round", "round", round+1, "packets", packetsThisRound)
@@ -217,29 +240,38 @@ func punchConeToSym(serverSocket *net.UDPConn, clientIP net.IP, tid uint32) (*Pu
 	return nil, fmt.Errorf("server punch timeout")
 }
 
-// PunchBothEasySym performs port-prediction based punching for two Easy Symmetric NATs.
-// Uses persistent listener goroutines for reliable packet detection.
+// PunchBothEasySym performs window-based punching for two Easy Symmetric NATs.
+// Both sides use their pre-created socket arrays and aim at the peer's fresh
+// window (exchanged via signaling), so the punch succeeds as soon as the
+// peer's sockets are mapped — no single-point prediction, no wasted sockets.
 func punchBothEasySym(
+	arr *UDPSocketArray,
 	peerAddr *net.UDPAddr,
-	myIncremental bool,
 	peerIncremental bool,
-	myCurrentPort int,
 	tid uint32,
+	peerWindow *PortWindow,
 ) (*PunchedSocket, error) {
-	slog.Info("Starting BothEasySym punch", "peer", peerAddr, "my_inc", myIncremental, "peer_inc", peerIncremental)
-
-	// Predict peer's next port
-	predictedPeerPort := peerAddr.Port
-	if peerIncremental {
-		predictedPeerPort += EasySymPortOffset
-	} else {
-		predictedPeerPort -= EasySymPortOffset
+	slog.Info("Starting BothEasySym punch", "peer", peerAddr, "peer_window", peerWindow)
+	if arr == nil {
+		return nil, fmt.Errorf("BothEasySym requires a pre-created socket array")
 	}
-	targetAddr := &net.UDPAddr{IP: peerAddr.IP, Port: predictedPeerPort}
 
-	arr, err := NewUDPSocketArray(BothEasySymSocketCount)
-	if err != nil {
-		return nil, fmt.Errorf("create socket array: %w", err)
+	// Aim at the peer's window when known; fall back to single-point
+	// prediction around its advertised port.
+	var targetPorts []int
+	if peerWindow != nil && peerWindow.Count > 0 {
+		targetPorts = make([]int, peerWindow.Count)
+		for i := range targetPorts {
+			targetPorts[i] = peerWindow.Base + i
+		}
+	} else {
+		predictedPeerPort := peerAddr.Port
+		if peerIncremental {
+			predictedPeerPort += EasySymPortOffset
+		} else {
+			predictedPeerPort -= EasySymPortOffset
+		}
+		targetPorts = []int{predictedPeerPort}
 	}
 
 	pkt := MakePunchPacket(tid)
@@ -279,7 +311,11 @@ func punchBothEasySym(
 	}
 
 	for time.Now().Before(deadline) {
-		arr.SendAll(pkt, targetAddr)
+		// Send to the whole target window (or the single predicted port).
+		for _, port := range targetPorts {
+			dst := &net.UDPAddr{IP: peerAddr.IP, Port: port}
+			arr.SendAll(pkt, dst)
+		}
 
 		select {
 		case r := <-resultCh:
@@ -296,7 +332,6 @@ func punchBothEasySym(
 	}
 
 	close(stopListening)
-	arr.Close()
 	return nil, fmt.Errorf("both easy sym punch timeout")
 }
 
@@ -397,13 +432,18 @@ func CreatePunchSocket(stunServer string) (*net.UDPConn, *NATInfo, error) {
 }
 
 // ExecutePunch runs the appropriate punch strategy based on method and NAT types.
-// punchSock may be nil; Symmetric-side punch functions create their own sockets.
+// punchSock is the Cone side's dedicated socket (may be nil for Sym-side callers);
+// peerWindow is the peer's socket-array window from signaling (nil when unknown);
+// myArr is the pre-created socket array (Sym side, whose base was signaled to the
+// peer); nil when we are the Cone side.
 func ExecutePunch(
 	myNAT *NATInfo,
 	peerNAT *NATInfo,
 	method PunchMethod,
 	tid uint32,
 	punchSock *net.UDPConn,
+	peerWindow *PortWindow,
+	myArr *UDPSocketArray,
 ) (*PunchedSocket, error) {
 	peerAddr := &net.UDPAddr{
 		IP:   net.ParseIP(peerNAT.PublicIP),
@@ -419,22 +459,25 @@ func ExecutePunch(
 
 	case PunchSymToCone:
 		if myNAT.Type.IsSymmetric() {
-			// I am Symmetric, peer is Cone → birthday attack from my side
-			return punchSymToCone(peerAddr, tid)
+			// I am Symmetric, peer is Cone → birthday attack from my side,
+			// using my pre-created socket array.
+			return punchSymToCone(myArr, peerAddr, tid)
 		}
-		// I am Cone, peer is Symmetric → send to random ports on peer's IP
+		// I am Cone, peer is Symmetric → send to the peer's socket window
+		// when known (Easy), else random ports on the peer's IP (Hard).
 		if punchSock == nil {
 			return nil, fmt.Errorf("ConeToSym requires a punch socket")
 		}
-		return punchConeToSym(punchSock, net.ParseIP(peerNAT.PublicIP), tid)
+		return punchConeToSym(punchSock, net.ParseIP(peerNAT.PublicIP), tid, peerWindow)
 
 	case PunchEasySymToEasySym:
+		// Both Easy Symmetric: use my pre-created array, aim at the peer's window.
 		return punchBothEasySym(
+			myArr,
 			peerAddr,
-			myNAT.Type == NATSymmetricEasyInc,
 			peerNAT.Type == NATSymmetricEasyInc,
-			myNAT.PublicPort,
 			tid,
+			peerWindow,
 		)
 
 	default:

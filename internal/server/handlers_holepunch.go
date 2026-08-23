@@ -76,9 +76,9 @@ func (s *Server) handleHolePunchSignaling(stream network.Stream) {
 		natInfo,
 		stunServers[0],
 		sessionToken,
-		func(punchSock *net.UDPConn, myNAT *holepunch.NATInfo, clientNAT *holepunch.NATInfo, method holepunch.PunchMethod, tid uint32) error {
+		func(punchSock *net.UDPConn, socketArr *holepunch.UDPSocketArray, myNAT *holepunch.NATInfo, clientNAT *holepunch.NATInfo, clientWindow *holepunch.PortWindow, method holepunch.PunchMethod, tid uint32) error {
 			// Start punch + QUIC goroutine
-			go s.handlePunchAndQUIC(punchSock, myNAT, clientNAT, method, tid, sessionToken, remotePeer)
+			go s.handlePunchAndQUIC(punchSock, socketArr, myNAT, clientNAT, clientWindow, method, tid, sessionToken, remotePeer)
 			return nil
 		},
 	)
@@ -88,21 +88,29 @@ func (s *Server) handleHolePunchSignaling(stream network.Stream) {
 }
 
 // handlePunchAndQUIC performs the punch, sets up QUIC, and handles the direct connection.
+// socketArr is the pre-created socket array (Symmetric server side, whose base
+// was signaled to the client); nil for a Cone server.
 func (s *Server) handlePunchAndQUIC(
 	punchSock *net.UDPConn,
+	socketArr *holepunch.UDPSocketArray,
 	myNAT *holepunch.NATInfo,
 	clientNAT *holepunch.NATInfo,
+	clientWindow *holepunch.PortWindow,
 	method holepunch.PunchMethod,
 	tid uint32,
 	sessionToken []byte,
 	clientPeer peer.ID,
 ) {
-	// 1. Execute punch
-	punched, err := holepunch.ExecutePunch(myNAT, clientNAT, method, tid, punchSock)
+	// 1. Execute punch. Cone server aims at the client's window; Symmetric
+	// server uses its pre-created array.
+	punched, err := holepunch.ExecutePunch(myNAT, clientNAT, method, tid, punchSock, clientWindow, socketArr)
 	if err != nil {
 		slog.Error("Hole punch failed", "error", err, "client", clientPeer.ShortString())
 		if punchSock != nil {
 			punchSock.Close()
+		}
+		if socketArr != nil {
+			socketArr.Close()
 		}
 		return
 	}

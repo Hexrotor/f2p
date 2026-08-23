@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"sort"
 	"time"
 )
 
@@ -166,6 +165,81 @@ func stunQuery(conn *net.UDPConn, serverAddr string) (*stunMappedAddr, error) {
 	return parseSTUNBindingResponse(buf[:n], txID)
 }
 
+// CreateSocketArrayWithBase binds n UDP sockets and learns the mapping step
+// by probing the first two against the STUN server. On an Easy Symmetric NAT
+// the sockets map consecutively; the returned window is where the array's
+// punch-phase mappings will land. Returns a nil window when the STUN probe
+// fails (the base is then unknown and the peer falls back to full-port
+// scanning).
+func CreateSocketArrayWithBase(n int, stunServer string) (*UDPSocketArray, *PortWindow, error) {
+	arr, err := NewUDPSocketArray(n)
+	if err != nil {
+		return nil, nil, err
+	}
+	base, err := DetectSocketBase(arr.sockets[0], stunServer)
+	if err != nil {
+		arr.Close()
+		return nil, nil, fmt.Errorf("STUN base query: %w", err)
+	}
+	// Probe a second socket to learn the allocation step. Only 2 mappings
+	// are consumed by the probes (a socket's mapping is created on its first
+	// outbound packet); the punch-phase mappings continue the sequence from
+	// base + 2*step.
+	step := 1
+	second, err := DetectSocketBase(arr.sockets[1], stunServer)
+	if err == nil && second != base {
+		d := second - base
+		if d > 0 && d < 100 {
+			step = d
+		} else if d < 0 && d > -100 {
+			step = d
+		}
+	}
+	// Punch-phase mapping of socket[i] = base + (2+i)*step. Window covers
+	// [base+2*step, base+(n+1)*step] inclusive (count = n*step+1). Clamp to
+	// the valid port range so the window never wraps or targets port 0.
+	if step < 0 {
+		start := base + 2*step + step*(n-1)
+		if start < 1 {
+			start = 1
+		}
+		end := base + 2*step
+		if end > 65535 {
+			end = 65535
+		}
+		if end < start {
+			end = start
+		}
+		return arr, &PortWindow{Base: start, Count: end - start + 1}, nil
+	}
+	start := base + 2*step
+	if start < 1 {
+		start = 1
+	} else if start > 65535 {
+		start = 65535
+	}
+	end := base + 2*step + n*step
+	if end > 65535 {
+		end = 65535
+	}
+	if end < start {
+		end = start
+	}
+	return arr, &PortWindow{Base: start, Count: end - start + 1}, nil
+}
+
+// DetectSocketBase queries a STUN server from the given socket and returns the
+// observed public port. Used on a punch socket array's first socket to learn a
+// fresh mapping base: Easy Symmetric NATs allocate sequentially, so the other
+// sockets' mappings to the peer land near this anchor.
+func DetectSocketBase(conn *net.UDPConn, stunServer string) (int, error) {
+	mapped, err := stunQuery(conn, stunServer)
+	if err != nil {
+		return 0, err
+	}
+	return mapped.Port, nil
+}
+
 // DetectNAT detects the NAT type by querying multiple STUN servers.
 // Returns the NATType and the public address (IP:Port) as seen by the first STUN server.
 func DetectNAT(stunServers []string) (*NATInfo, error) {
@@ -181,6 +255,7 @@ func DetectNAT(stunServers []string) (*NATInfo, error) {
 	defer sock1.Close()
 
 	var results []stunMappedAddr
+	var resultServer []string // parallel to results: which server each mapping came from
 	var publicIPs []string
 
 	for _, server := range stunServers {
@@ -191,6 +266,7 @@ func DetectNAT(stunServers []string) (*NATInfo, error) {
 		}
 		slog.Debug("STUN response", "server", server, "mapped", fmt.Sprintf("%s:%d", mapped.IP, mapped.Port))
 		results = append(results, *mapped)
+		resultServer = append(resultServer, server)
 		publicIPs = append(publicIPs, mapped.IP.String())
 	}
 
@@ -238,53 +314,72 @@ func DetectNAT(stunServers []string) (*NATInfo, error) {
 		return info, nil
 	}
 
-	// Check port increment pattern using extra socket test
-	ports := make([]int, len(results))
-	for i, r := range results {
-		ports[i] = r.Port
-	}
-	sort.Ints(ports)
+	// Ports differ across destinations → endpoint-dependent mapping.
+	// Classify Easy vs Hard by probing the SAME destination from multiple
+	// fresh sockets: the deltas between consecutive mappings are the NAT's
+	// per-socket allocation steps (time-ordered increments). A single pair
+	// can land on a zero delta (same-port reuse) or an odd jump, so take
+	// three samples and use the smallest non-zero delta — that is the
+	// steady allocation step. Use the first server that responded so all
+	// samples hit the same destination.
+	probeServer := resultServer[0]
 
-	maxPortDiff := ports[len(ports)-1] - ports[0]
-	if maxPortDiff > 100 {
+	var deltas []int
+	prevPort := results[0].Port
+	basePort = prevPort
+	for i := 0; i < 2; i++ {
+		sock, sockErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if sockErr != nil {
+			break
+		}
+		mapped, queryErr := stunQuery(sock, probeServer)
+		sock.Close()
+		if queryErr != nil {
+			break
+		}
+		delta := mapped.Port - prevPort
+		if delta != 0 {
+			deltas = append(deltas, delta)
+		}
+		prevPort = mapped.Port
+		basePort = mapped.Port
+	}
+
+	if len(deltas) == 0 {
+		// All samples identical (same-port reuse) or all failed: cannot
+		// classify a step, treat as Hard.
 		info.Type = NATSymmetricHard
-		slog.Info("NAT detected", "type", info.Type, "port_range", maxPortDiff)
+		slog.Info("NAT detected", "type", info.Type, "reason", "no port step observed")
 		return info, nil
 	}
 
-	// Extra bind test: new socket to same STUN server, check port pattern
-	sock2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		info.Type = NATSymmetricHard
-		return info, nil
-	}
-	defer sock2.Close()
-
-	extraMapped, err := stunQuery(sock2, stunServers[0])
-	if err != nil {
-		info.Type = NATSymmetricHard
-		return info, nil
+	// Pick the smallest-magnitude delta: the stable allocation step.
+	step := deltas[0]
+	for _, d := range deltas[1:] {
+		if absInt(d) < absInt(step) {
+			step = d
+		}
 	}
 
-	// Compare extra port with the range from sock1
-	maxPort := ports[len(ports)-1]
-	minPort := ports[0]
-
-	incDiff := extraMapped.Port - maxPort
-	decDiff := minPort - extraMapped.Port
-
-	if incDiff > 0 && incDiff < 100 {
+	if step > 0 && step < 100 {
 		info.Type = NATSymmetricEasyInc
-		info.PublicPort = extraMapped.Port // use latest mapping as base
-	} else if decDiff > 0 && decDiff < 100 {
+		info.PublicPort = basePort // use latest mapping as base
+	} else if step < 0 && step > -100 {
 		info.Type = NATSymmetricEasyDec
-		info.PublicPort = extraMapped.Port
+		info.PublicPort = basePort
 	} else {
 		info.Type = NATSymmetricHard
 	}
 
 	slog.Info("NAT detected", "type", info.Type, "public", fmt.Sprintf("%s:%d", info.PublicIP, info.PublicPort))
 	return info, nil
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func uniqueStrings(ss []string) []string {

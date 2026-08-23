@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"time"
 
 	"github.com/Hexrotor/f2p/internal/holepunch"
@@ -15,8 +16,10 @@ import (
 	"github.com/Hexrotor/f2p/internal/version"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
+	"github.com/multiformats/go-multiaddr"
 )
 
 const (
@@ -32,11 +35,34 @@ func (c *Client) connectToServer(peerID peer.ID) error {
 	// so openDataStream and monitorControlStream don't use dead connections.
 	c.cleanupPreviousConnection()
 
-	slog.Info("Querying", "server_id", peerID.ShortString())
-	peerInfo, err := c.dht.FindPeer(c.ctx, peerID)
-	if err != nil {
-		slog.Error("DHT find peer failed", "server_id", peerID.ShortString(), "error", err)
-		return err
+	var peerInfo peer.AddrInfo
+	var err error
+
+	// Test hook (F2P_TEST_FORCE_RELAY=1): skip DHT lookup entirely and use
+	// only the circuit address from F2P_TEST_CIRCUIT_ADDR, so the connect
+	// goes through a relay and the DCUtR/hole-punch fallback path is
+	// exercised (same-machine punch testing). Direct addresses never enter
+	// the peerstore, so the swarm cannot shortcut to them.
+	if os.Getenv("F2P_TEST_FORCE_RELAY") == "1" {
+		circuitStr := os.Getenv("F2P_TEST_CIRCUIT_ADDR")
+		if circuitStr == "" {
+			return fmt.Errorf("F2P_TEST_FORCE_RELAY requires F2P_TEST_CIRCUIT_ADDR")
+		}
+		circuitAddr, err := multiaddr.NewMultiaddr(circuitStr)
+		if err != nil {
+			return fmt.Errorf("invalid F2P_TEST_CIRCUIT_ADDR: %w", err)
+		}
+		c.host.Peerstore().ClearAddrs(peerID)
+		c.host.Peerstore().AddAddrs(peerID, []multiaddr.Multiaddr{circuitAddr}, peerstore.PermanentAddrTTL)
+		peerInfo = peer.AddrInfo{ID: peerID, Addrs: []multiaddr.Multiaddr{circuitAddr}}
+		slog.Info("F2P_TEST_FORCE_RELAY: using circuit addr only", "addr", circuitStr)
+	} else {
+		slog.Info("Querying", "server_id", peerID.ShortString())
+		peerInfo, err = c.dht.FindPeer(c.ctx, peerID)
+		if err != nil {
+			slog.Error("DHT find peer failed", "server_id", peerID.ShortString(), "error", err)
+			return err
+		}
 	}
 
 	slog.Info("FindPeer", "peer_id", peerID.ShortString(), "addresses", peerInfo.Addrs)
@@ -152,37 +178,69 @@ func (c *Client) attemptHolePunch(peerID peer.ID) error {
 			"public", fmt.Sprintf("%s:%d", natInfo.PublicIP, natInfo.PublicPort))
 	}
 
-	// 2. Signaling over relay
+	// 2. If I am the Easy Symmetric side, pre-create my punch socket array
+	// and learn its fresh STUN base so the server can aim at my window.
+	// Hard Symmetric mappings are random — no window to aim at, and the
+	// server must fall back to full-port scanning. The array is created
+	// before signaling because its base is part of the exchange. On probe
+	// failure the punch still proceeds without a window (the server scans
+	// the full port space).
+	var myArr *holepunch.UDPSocketArray
+	var myWindow *holepunch.PortWindow
+	if natInfo.Type.IsEasySymmetric() {
+		arr, window, err := holepunch.CreateSocketArrayWithBase(holepunch.BothEasySymSocketCount, stunServers[0])
+		if err != nil {
+			slog.Warn("Failed to create punch socket array, falling back to windowless punch", "error", err)
+		} else {
+			myArr = arr
+			myWindow = window
+		}
+	}
+
+	// 3. Signaling over relay
 	sigCtx, sigCancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer sigCancel()
 
-	serverNAT, sessionToken, method, tid, err := holepunch.ClientSignaling(sigCtx, c.host, peerID, natInfo, c.config.Common.Protocol)
+	serverNAT, sessionToken, method, tid, serverWindow, err := holepunch.ClientSignaling(sigCtx, c.host, peerID, natInfo, myWindow, c.config.Common.Protocol)
 	if err != nil {
+		if myArr != nil {
+			myArr.Close()
+		}
 		return fmt.Errorf("signaling failed: %w", err)
 	}
-	slog.Info("Signaling complete", "method", method, "server_nat", serverNAT.Type)
+	slog.Info("Signaling complete", "method", method, "server_nat", serverNAT.Type, "server_window", serverWindow)
 
-	// 3. Create punch socket if we're the Cone side
+	// 4. Create punch socket if we're the Cone side
 	var punchSock *net.UDPConn
 	if natInfo.Type.IsCone() && method != holepunch.PunchSymToCone {
 		// ConeToCone: need a dedicated socket
 		punchSock, natInfo, err = holepunch.CreatePunchSocket(stunServers[0])
 		if err != nil {
+			if myArr != nil {
+				myArr.Close()
+			}
 			return fmt.Errorf("create punch socket: %w", err)
 		}
 	} else if natInfo.Type.IsCone() && method == holepunch.PunchSymToCone {
 		// I'm Cone, server is Sym: need a socket to send from
 		punchSock, _, err = holepunch.CreatePunchSocket(stunServers[0])
 		if err != nil {
+			if myArr != nil {
+				myArr.Close()
+			}
 			return fmt.Errorf("create punch socket: %w", err)
 		}
 	}
 
-	// 4. Punch
-	punched, err := holepunch.ExecutePunch(natInfo, serverNAT, method, tid, punchSock)
+	// 5. Punch. Symmetric side uses its pre-created array (whose base the
+	// server aims at); Cone side aims at the server's window.
+	punched, err := holepunch.ExecutePunch(natInfo, serverNAT, method, tid, punchSock, serverWindow, myArr)
 	if err != nil {
 		if punchSock != nil {
 			punchSock.Close()
+		}
+		if myArr != nil {
+			myArr.Close()
 		}
 		return fmt.Errorf("hole punch failed: %w", err)
 	}

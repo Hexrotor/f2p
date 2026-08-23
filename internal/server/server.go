@@ -125,8 +125,15 @@ func (s *Server) Start() error {
 		libp2p.NATPortMap(),
 		libp2p.EnableAutoRelayWithPeerSource(
 			s.createAutoRelayPeerSource(),
+			// f2p is a single-server deployment: a relay circuit must be
+			// available as soon as possible. The defaults wait for 4 relay
+			// candidates (a DHT query cycle, ~30s on a healthy network)
+			// before reserving; one candidate is enough for us, and the
+			// boot delay guarantees we proceed even if the DHT is slow.
+			autorelay.WithMinCandidates(1),
+			autorelay.WithBootDelay(10*time.Second),
+			autorelay.WithMinInterval(30*time.Second),
 			autorelay.WithMaxCandidateAge(time.Minute*30),
-			autorelay.WithMinInterval(time.Minute*15),
 			autorelay.WithNumRelays(3),
 		),
 		libp2p.UserAgent(version.UserAgent()),
@@ -180,7 +187,7 @@ func (s *Server) Start() error {
 
 	bootstrapPeers := dht.GetDefaultBootstrapPeerAddrInfos()
 
-	s.dht, err = dht.New(s.ctx, s.host, dht.BootstrapPeers(bootstrapPeers...))
+	s.dht, err = dht.New(s.host, dht.BootstrapPeers(bootstrapPeers...))
 	if err != nil {
 		return fmt.Errorf("failed to create DHT: %v", err)
 	}
@@ -190,37 +197,19 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to bootstrap DHT: %v", err)
 	}
 
-	for {
-		if len(s.dht.RoutingTable().ListPeers()) > 0 {
-			break
-		}
-		time.Sleep(time.Second)
-	}
+	// Wait for the routing table to populate, bounded so a slow network
+	// never blocks startup indefinitely. Bootstrap() is a non-blocking
+	// kick-off (RefreshNoWait); the routing table fills as the first
+	// bootstrap queries return.
+	fmt.Println("Waiting for DHT routing table...")
+	s.waitForRoutingTable(15 * time.Second)
 
-	fmt.Println("Waiting for relay...")
-	relayTimeout := time.After(60 * time.Second)
-	relayTicker := time.NewTicker(2 * time.Second)
-	defer relayTicker.Stop()
-
-	relayFound := false
-	for !relayFound {
-		select {
-		case <-relayTimeout:
-			fmt.Println("Timeout waiting for relay circuit addresses, continuing anyway...")
-			relayFound = true
-		case <-relayTicker.C:
-			addrs := s.host.Addrs()
-			for _, addr := range addrs {
-				addrStr := addr.String()
-				if strings.Contains(addrStr, "p2p-circuit") {
-					relayFound = true
-					break
-				}
-			}
-		case <-s.ctx.Done():
-			return fmt.Errorf("context cancelled while waiting for relay")
-		}
-	}
+	// Relay reservation happens asynchronously: AutoNAT (15s boot delay)
+	// must first judge reachability before AutoRelay starts finding
+	// candidates. Waiting for it here would block startup for up to a
+	// minute on a healthy network. Start ready, log the circuit address
+	// when the reservation lands.
+	go s.waitForRelay()
 
 	s.printServerInfo()
 
@@ -231,6 +220,43 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// waitForRoutingTable polls the DHT routing table until it has peers or the
+// timeout elapses. Does not fail startup on timeout — the DHT keeps filling
+// in the background and connectToServer gates on it.
+func (s *Server) waitForRoutingTable(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for len(s.dht.RoutingTable().ListPeers()) == 0 {
+		if time.Now().After(deadline) {
+			fmt.Println("Timeout waiting for DHT routing table, continuing...")
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	fmt.Printf("DHT routing table ready (%d peers)\n", len(s.dht.RoutingTable().ListPeers()))
+}
+
+// waitForRelay polls for a reserved relay circuit address in the background.
+// AutoRelay publishes /p2p-circuit addresses only after AutoNAT judges us
+// private and a reservation succeeds; the reservation itself is retried by
+// AutoRelay, so a failed poll just means it is not there yet.
+func (s *Server) waitForRelay() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			for _, addr := range s.host.Addrs() {
+				if strings.Contains(addr.String(), "p2p-circuit") {
+					fmt.Println("Relay circuit reserved:", addr.String())
+					return
+				}
+			}
+		}
+	}
+}
+
 func (s *Server) createAutoRelayPeerSource() func(ctx context.Context, numPeers int) <-chan peer.AddrInfo {
 	return func(ctx context.Context, numPeers int) <-chan peer.AddrInfo {
 		slog.Debug("Fetching closest peers for AutoRelay")
@@ -238,32 +264,54 @@ func (s *Server) createAutoRelayPeerSource() func(ctx context.Context, numPeers 
 		go func() {
 			defer close(peerChan)
 
+			// Bootstrap peers first: the 5 public IPFS nodes are fixed,
+			// known to support relay, and their addresses are in the
+			// peerstore from the DHT bootstrap — no query needed. This
+			// gets AutoRelay its first candidate in milliseconds instead
+			// of waiting for a GetClosestPeers round trip.
+			sent := 0
+			for _, bpi := range dht.GetDefaultBootstrapPeerAddrInfos() {
+				if numPeers > 0 && sent >= numPeers {
+					return
+				}
+				addrs := s.host.Peerstore().Addrs(bpi.ID)
+				if len(addrs) == 0 {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case peerChan <- peer.AddrInfo{ID: bpi.ID, Addrs: addrs}:
+					sent++
+				}
+			}
+			if numPeers > 0 && sent >= numPeers {
+				return
+			}
+
+			// Fall back to DHT closest peers for additional candidates.
 			closestPeers, err := s.dht.GetClosestPeers(ctx, s.host.ID().String())
 			if err != nil {
 				slog.Error("Failed to get closest peers", "error", err)
 				return
 			}
 
-			count := 0
 			for _, peerID := range closestPeers {
-				if numPeers > 0 && count >= numPeers {
-					break
+				if numPeers > 0 && sent >= numPeers {
+					return
 				}
-
 				if peerID == s.host.ID() {
 					continue
 				}
-
 				addrs := s.host.Peerstore().Addrs(peerID)
 				if len(addrs) == 0 {
 					continue
 				}
-
 				select {
 				case <-ctx.Done():
 					return
 				case peerChan <- peer.AddrInfo{ID: peerID, Addrs: addrs}:
-					count++
+					sent++
 				}
 			}
 		}()

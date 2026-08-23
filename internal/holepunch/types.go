@@ -85,24 +85,9 @@ func DeterminePunchMethod(clientNAT, serverNAT NATType) PunchMethod {
 
 // NATInfo holds the detected NAT information for a peer.
 type NATInfo struct {
-	Type       NATType `json:"type"`
-	PublicIP   string  `json:"public_ip"`
-	PublicPort int     `json:"public_port"`
-}
-
-// SignalMsg is the message exchanged during hole punch signaling.
-type SignalMsg struct {
-	// Phase 1: NAT info exchange
-	NATInfo *NATInfo `json:"nat_info,omitempty"`
-	// Phase 2: Punch coordination
-	PunchReady bool   `json:"punch_ready,omitempty"`
-	Method     int    `json:"method,omitempty"`
-	TID        uint32 `json:"tid,omitempty"`
-	// Phase 3: Result
-	Success      bool   `json:"success,omitempty"`
-	SessionToken []byte `json:"session_token,omitempty"`
-	// Error
-	Error string `json:"error,omitempty"`
+	Type       NATType
+	PublicIP   string
+	PublicPort int
 }
 
 // PunchPacket is the UDP packet sent during hole punching.
@@ -138,6 +123,15 @@ type PunchedSocket struct {
 	Conn       *net.UDPConn
 	LocalAddr  *net.UDPAddr
 	RemoteAddr *net.UDPAddr
+}
+
+// PortWindow describes the fresh STUN-observed mapping base of a peer's
+// punch socket array. The peer binds N sockets (consecutive local ports,
+// typically consecutive mapped ports on an Easy Symmetric NAT); the window
+// [Base, Base+Count) is where its punch packets arrive.
+type PortWindow struct {
+	Base  int
+	Count int
 }
 
 func (p *PunchedSocket) String() string {
