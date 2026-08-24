@@ -135,9 +135,9 @@ func Load(configPath string) (*Config, error) {
 	// - chunk size（KB）: 8..128
 	// - zstd level: 1..20
 	const (
-		defaultMinB    = 256  // 256B
-		defaultChunkKB = 32   // 32KB
-		defaultLevel   = 15   // zstd level default, measured: 20 costs 2x CPU for ~0.01pp ratio gain
+		defaultMinB    = 256 // 256B
+		defaultChunkKB = 32  // 32KB
+		defaultLevel   = 15  // zstd level default, measured: 20 costs 2x CPU for ~0.01pp ratio gain
 		minMinB        = 32  // 32B
 		maxMinB        = 2048
 		minChunkKB     = 8   // 8KB

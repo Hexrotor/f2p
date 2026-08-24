@@ -57,9 +57,8 @@ const (
 	maxSigWindowCount = 4096
 
 	// sigErr* are the msg3 error codes (see wire layout).
-	sigErrNone    = 0
-	sigErrPunch   = 1 // server failed to start the punch goroutine
-	sigErrTimeout = 2 // server timed out waiting for the client
+	sigErrNone  = 0
+	sigErrPunch = 1 // server failed to start the punch goroutine
 )
 
 // encodeIP4 packs an IPv4 address into 4 bytes; non-IPv4 falls back to zeros.

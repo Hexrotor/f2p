@@ -57,8 +57,6 @@ func (a *UDPSocketArray) Close() {
 //  2. Cone side sends to the Sym side's socket window (or scans ports for Hard)
 //  3. Any socket that receives the Cone peer's packet → punched
 func punchSymToCone(arr *UDPSocketArray, serverAddr *net.UDPAddr, tid uint32) (*PunchedSocket, error) {
-	slog.Info("Starting SymToCone punch (birthday attack)", "server", serverAddr, "sockets", len(arr.sockets))
-
 	// The array is normally pre-created by the caller so its fresh base can
 	// be signaled to the Cone peer. Hard Symmetric callers have no window to
 	// signal, so they pass nil — self-create the array (the Cone peer will
@@ -73,6 +71,7 @@ func punchSymToCone(arr *UDPSocketArray, serverAddr *net.UDPAddr, tid uint32) (*
 		}
 		selfCreated = true
 	}
+	slog.Info("Starting SymToCone punch (birthday attack)", "server", serverAddr, "sockets", len(arr.sockets))
 
 	pkt := MakePunchPacket(tid)
 	deadline := time.Now().Add(PunchTimeout)

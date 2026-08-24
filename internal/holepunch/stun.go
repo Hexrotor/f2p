@@ -196,9 +196,10 @@ func CreateSocketArrayWithBase(n int, stunServer string) (*UDPSocketArray, *Port
 		}
 	}
 	// Punch-phase mapping of socket[i] = base + (2+i)*step (step may be
-	// negative). Window covers all n mappings:
-	//   step > 0: [base+2s, base+(n+1)s], count = n*s+1
-	//   step < 0: [base-(n+1)|s|, base-2|s|], count = n*|s|+1
+	// negative). The window starts at the first punch-phase mapping and is
+	// sized to cover all n mappings (each socket's mapping differs by step):
+	//   step > 0: [base+2s, base+(n+2)s], count = n*s+1
+	//   step < 0: [base-(n+1)|s|, base-2|s|], count = (n-1)*|s|+1
 	// (the two probe sockets consumed mappings at base and base+step; the
 	// punch-phase sequence starts at base+2*step). Clamp to [1,65535] so the
 	// window never wraps or targets port 0.

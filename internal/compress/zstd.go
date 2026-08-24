@@ -39,7 +39,7 @@ const (
 )
 
 var (
-	zstdLevel      = 20
+	zstdLevel      = 15 // fallback until ConfigureZstdParams runs; matches the config default
 	zstdMinSizeB   = 256
 	zstdChunkSizeB = 32 * 1024
 )
