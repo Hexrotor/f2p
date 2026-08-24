@@ -73,12 +73,12 @@ func ClientSignaling(ctx context.Context, h host.Host, serverID peer.ID, myNAT *
 		"window", serverWindow)
 
 	// Wait for server's "ready" signal (server has started its punch goroutine)
-	readyErr, err := readSigMsg3(stream)
+	readyErr, readyCode, err := readSigMsg3(stream)
 	if err != nil {
 		return nil, nil, PunchNone, 0, nil, fmt.Errorf("read ready signal: %w", err)
 	}
 	if readyErr {
-		return nil, nil, PunchNone, 0, nil, fmt.Errorf("server not ready")
+		return nil, nil, PunchNone, 0, nil, fmt.Errorf("server not ready (error code %d)", readyCode)
 	}
 
 	return serverNAT, token, method, tid, serverWindow, nil
@@ -186,7 +186,7 @@ func ServerSignalingHandler(
 
 	// Let caller prepare (start punch + QUIC goroutines)
 	if err := onPunchReady(punchSock, socketArr, myNAT, clientNAT, clientWindow, method, tid); err != nil {
-		_ = writeSigMsg3(stream, true)
+		_ = writeSigMsg3(stream, true, sigErrPunch)
 		if punchSock != nil {
 			punchSock.Close()
 		}
@@ -197,7 +197,7 @@ func ServerSignalingHandler(
 	}
 
 	// Signal ready to client
-	if err := writeSigMsg3(stream, false); err != nil {
+	if err := writeSigMsg3(stream, false, sigErrNone); err != nil {
 		return fmt.Errorf("send ready: %w", err)
 	}
 

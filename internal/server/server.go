@@ -204,11 +204,11 @@ func (s *Server) Start() error {
 	fmt.Println("Waiting for DHT routing table...")
 	s.waitForRoutingTable(15 * time.Second)
 
-	// Relay reservation happens asynchronously: AutoNAT (15s boot delay)
-	// must first judge reachability before AutoRelay starts finding
-	// candidates. Waiting for it here would block startup for up to a
-	// minute on a healthy network. Start ready, log the circuit address
-	// when the reservation lands.
+	// Relay reservation happens asynchronously: AutoNAT must first judge
+	// reachability (default 15s boot delay) before AutoRelay (boot delay
+	// configured below) starts finding candidates. Waiting for it here would
+	// block startup for up to a minute on a healthy network. Start ready,
+	// log the circuit address when the reservation lands.
 	go s.waitForRelay()
 
 	s.printServerInfo()

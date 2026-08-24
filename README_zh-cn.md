@@ -12,7 +12,7 @@ F2P 是一个基于 libp2p 的远程端口转发程序，支持 TCP+UDP，使用
 
 ### 编译
 
-本项目使用 CGO 以支持高性能 zstd 压缩，需要 **Go 1.25+** 和 C 编译环境。
+本项目使用 CGO 以支持高性能 zstd 压缩，需要 **Go 1.26+** 和 C 编译环境。
 
 #### Windows
 1. 安装 [MinGW-w64](https://www.mingw-w64.org/) 并配置到 PATH。
@@ -68,6 +68,13 @@ Examples:
   f2p server.toml          # Run with server.toml
 ```
 
+### 测试钩子
+
+以下环境变量仅供自动化测试使用，正常使用请忽略。
+
+- `F2P_TEST_FORCE_RELAY=1` + `F2P_TEST_CIRCUIT_ADDR=<multiaddr>`：跳过 DHT 查询，
+  仅通过指定的中继电路地址拨号，强制走 DCUtR / 自定义打洞回退路径（用于同机打洞测试）。
+
 ## 配置文件
 
 程序启动时会检查配置文件。若配置文件不存在，会启动交互式创建流程。**请直接修改程序生成的配置文件，勿从此页复制。**
@@ -106,7 +113,7 @@ protocol = "f2p-forward/0.2.0" # libp2p 提供的协议功能，用于区分服�
 # libp2p multiaddr 监听地址，按需改动，端口 0 表示随机
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
-zstd_level = 20           # zstd 压缩等级 1-20，越大压缩率越高，但 CPU 消耗也越多，后续可能会考虑调整默认值
+zstd_level = 15           # zstd 压缩等级 1-20，越大压缩率越高，但 CPU 消耗也越多，15 级以上收益趋近于零
 zstd_min_size_b = 256     # 压缩开启阈值，默认 256 字节
 zstd_chunk_size_kb = 32   # 压缩分块大小
 ```
@@ -141,7 +148,7 @@ protocol = "f2p-forward/0.2.0" # libp2p 提供的协议功能，用于区分服�
 # libp2p multiaddr 监听地址，按需改动，端口 0 表示随机
 listen = ["/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0", "/ip4/0.0.0.0/udp/0/webrtc-direct", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip4/0.0.0.0/udp/0/quic-v1/webtransport", "/ip6/::/udp/0/webrtc-direct", "/ip6/::/udp/0/quic-v1", "/ip6/::/udp/0/quic-v1/webtransport"]
 log_level = "info"
-zstd_level = 20           # zstd 压缩等级 1-20，越大压缩率越高，但 CPU 消耗也越多，后续可能会考虑调整默认值
+zstd_level = 15           # zstd 压缩等级 1-20，越大压缩率越高，但 CPU 消耗也越多，15 级以上收益趋近于零
 zstd_min_size_b = 256     # 压缩开启阈值，默认 256 字节
 zstd_chunk_size_kb = 32   # 压缩分块大小
 ```

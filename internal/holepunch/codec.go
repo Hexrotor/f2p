@@ -37,6 +37,7 @@ import (
 //	msg3 (server → client):
 //	  byte  0    : msg type 3 (punch ready)
 //	  byte  1    : error flag
+//	  byte  2    : error code (0 = none; only meaningful when error flag set)
 //
 // Type byte = message kind. Version isolation is handled by the protocol
 // ID (f2p-forward/<version>), not by a codec version byte.
@@ -47,8 +48,18 @@ const (
 	sigTypePunchReady  = 3 // server → client: punch goroutine started
 	sigMsg1Len         = 16
 	sigMsg2Len         = 30
-	sigMsg3Len         = 2
+	sigMsg3Len         = 3
 	sigSessionTokenLen = 16
+
+	// maxSigWindowCount caps the peer-advertised window on parse: a
+	// malicious peer could otherwise declare a 65535-port window and amplify
+	// our per-round send volume.
+	maxSigWindowCount = 4096
+
+	// sigErr* are the msg3 error codes (see wire layout).
+	sigErrNone    = 0
+	sigErrPunch   = 1 // server failed to start the punch goroutine
+	sigErrTimeout = 2 // server timed out waiting for the client
 )
 
 // encodeIP4 packs an IPv4 address into 4 bytes; non-IPv4 falls back to zeros.
@@ -98,6 +109,9 @@ func readSigMsg1(r io.Reader) (natType NATType, pubIP string, pubPort, base, cou
 	pubPort = int(binary.BigEndian.Uint16(buf[6:8]))
 	base = int(binary.BigEndian.Uint16(buf[8:10]))
 	count = int(binary.BigEndian.Uint16(buf[10:12]))
+	if count > maxSigWindowCount {
+		count = maxSigWindowCount
+	}
 	tid = binary.BigEndian.Uint32(buf[12:16])
 	return
 }
@@ -141,24 +155,29 @@ func readSigMsg2(r io.Reader) (natType NATType, pubIP string, pubPort, base, cou
 	pubPort = int(binary.BigEndian.Uint16(buf[6:8]))
 	base = int(binary.BigEndian.Uint16(buf[8:10]))
 	count = int(binary.BigEndian.Uint16(buf[10:12]))
+	if count > maxSigWindowCount {
+		count = maxSigWindowCount
+	}
 	method = PunchMethod(buf[12])
 	token = append([]byte(nil), buf[13:29]...)
 	errFlag = buf[29] == 1
 	return
 }
 
-// writeSigMsg3 encodes msg3 (punch ready).
-func writeSigMsg3(w io.Writer, errFlag bool) error {
-	buf := []byte{sigTypePunchReady, 0}
+// writeSigMsg3 encodes msg3 (punch ready). errCode is only sent when the
+// error flag is set; otherwise it is zero.
+func writeSigMsg3(w io.Writer, errFlag bool, errCode byte) error {
+	buf := []byte{sigTypePunchReady, 0, 0}
 	if errFlag {
 		buf[1] = 1
+		buf[2] = errCode
 	}
 	_, err := w.Write(buf)
 	return err
 }
 
 // readSigMsg3 decodes msg3.
-func readSigMsg3(r io.Reader) (errFlag bool, err error) {
+func readSigMsg3(r io.Reader) (errFlag bool, errCode byte, err error) {
 	buf := make([]byte, sigMsg3Len)
 	if _, err = io.ReadFull(r, buf); err != nil {
 		return
@@ -168,6 +187,7 @@ func readSigMsg3(r io.Reader) (errFlag bool, err error) {
 		return
 	}
 	errFlag = buf[1] == 1
+	errCode = buf[2]
 	return
 }
 

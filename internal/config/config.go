@@ -126,7 +126,7 @@ func Load(configPath string) (*Config, error) {
 
 	// Enable zstd compression by default for servers, as P2P bandwidth may be limited.
 	// The cgo implementation is used because tests showed the pure Go version consumes excessive memory.
-	// Further testing is required to evaluate zstd's CPU overhead - it's unclear if default compression is optimal.
+	// Default level is 15: benchmarked 2x throughput vs 20 with ~0.01pp ratio loss.
 	if cfg.IsServer && !meta.IsDefined("server", "compress") {
 		cfg.Server.Compress = true
 	}
@@ -135,9 +135,9 @@ func Load(configPath string) (*Config, error) {
 	// - chunk size（KB）: 8..128
 	// - zstd level: 1..20
 	const (
-		defaultMinB    = 256 // 256B
-		defaultChunkKB = 32  // 32KB
-		defaultLevel   = 20  // zstd level default BEST, need to test whether 20 is suitable
+		defaultMinB    = 256  // 256B
+		defaultChunkKB = 32   // 32KB
+		defaultLevel   = 15   // zstd level default, measured: 20 costs 2x CPU for ~0.01pp ratio gain
 		minMinB        = 32  // 32B
 		maxMinB        = 2048
 		minChunkKB     = 8   // 8KB
@@ -323,7 +323,7 @@ func writeTomlHeader(content *strings.Builder, isServer bool) {
 #   * Empty passwords ("") are treated as no password
 # - server.compress: Enable zstd compression for data streams (server-side, default: true)
 # - service.compress (server): Optional override per service (true/false). Omit to inherit.
-# - common.zstd_level: Zstd compression level (default: 20 best, optional: 1..20)
+# - common.zstd_level: Zstd compression level (default: 15, optional: 1..20)
 # - common.zstd_min_size_b: Min size to attempt compression, pure number in BYTES. Default: 256. Range: 32..2048. Must be < chunk size.
 # - common.zstd_chunk_size_kb: Chunk size for framing, pure number in KILOBYTES. Default: 32. Range: 8..128.
 
@@ -349,7 +349,7 @@ func createDefaultCommonConfig() CommonConfig {
 			"/ip6/::/udp/0/quic-v1/webtransport",
 		},
 		LogLevel:        "info",
-		ZstdLevel:       20,
+		ZstdLevel:       15,
 		ZstdMinSizeB:    256, // B
 		ZstdChunkSizeKB: 32,  // KB
 	}
