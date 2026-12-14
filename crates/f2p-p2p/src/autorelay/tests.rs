@@ -17,6 +17,7 @@ fn boot_delay_only_gates_the_first_relay() {
         Candidate {
             added: now,
             addrs: Vec::new(),
+            expires_at: None,
         },
     );
     assert!(!relay.ready_to_reserve(now));
@@ -38,6 +39,7 @@ fn a_held_relay_bypasses_the_delay() {
         Candidate {
             added: now,
             addrs: Vec::new(),
+            expires_at: None,
         },
     );
     assert!(
@@ -58,6 +60,7 @@ fn old_candidates_expire_at_max_candidate_age() {
         Candidate {
             added: now,
             addrs: Vec::new(),
+            expires_at: None,
         },
     );
     relay.candidates.insert(
@@ -65,6 +68,7 @@ fn old_candidates_expire_at_max_candidate_age() {
         Candidate {
             added: now + Duration::from_secs(60),
             addrs: Vec::new(),
+            expires_at: None,
         },
     );
 
@@ -95,6 +99,7 @@ fn reject_puts_the_candidate_on_backoff_until_it_expires() {
         Candidate {
             added: now,
             addrs: Vec::new(),
+            expires_at: None,
         },
     );
 
@@ -107,6 +112,159 @@ fn reject_puts_the_candidate_on_backoff_until_it_expires() {
     assert!(relay.backoff.contains_key(&peer));
     relay.prune(now + Duration::from_secs(3600));
     assert!(!relay.backoff.contains_key(&peer));
+}
+
+#[test]
+fn seed_peers_are_offered_before_a_lookup_and_respect_backoff() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let addr: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+    relay.add_seed(seed, vec![addr]);
+
+    assert!(relay.offer_seeds(now));
+    assert!(relay.candidates.contains_key(&seed));
+    assert!(!relay.offer_seeds(now), "a candidate is offered only once");
+
+    relay.reject_relay(seed, now);
+    assert!(!relay.offer_seeds(now), "backed-off seeds are skipped");
+
+    let later = now + Duration::from_secs(3601);
+    relay.prune(later);
+    assert!(relay.offer_seeds(later));
+    assert!(relay.candidates.contains_key(&seed));
+}
+
+#[test]
+fn seeds_with_only_circuit_addresses_are_ignored() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{seed}/p2p-circuit")
+        .parse()
+        .unwrap();
+    let direct: Multiaddr = "/ip4/127.0.0.1/tcp/2".parse().unwrap();
+    relay.add_seed(seed, vec![circuit.clone()]);
+    assert!(!relay.offer_seeds(now));
+    assert!(!relay.candidates.contains_key(&seed));
+
+    relay.add_seed(seed, vec![circuit, direct.clone()]);
+    assert!(relay.offer_seeds(now));
+    let candidate = &relay.candidates[&seed];
+    assert_eq!(candidate.addrs, vec![direct]);
+}
+
+#[test]
+fn expired_seed_and_removed_seed_stop_being_offered() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let addr: Multiaddr = "/ip4/127.0.0.1/tcp/3".parse().unwrap();
+    relay.add_seed_with_ttl(seed, vec![addr.clone()], Duration::from_secs(10));
+    relay.prune(now + Duration::from_secs(11));
+    assert!(!relay.offer_seeds(now + Duration::from_secs(11)));
+
+    relay.add_seed(seed, vec![addr]);
+    relay.remove_seed(seed);
+    assert!(!relay.offer_seeds(now + Duration::from_secs(12)));
+}
+
+#[test]
+fn seed_ttl_also_bounds_the_derived_candidate() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let addr: Multiaddr = "/ip4/127.0.0.1/tcp/5".parse().unwrap();
+    relay.add_seed_with_ttl(seed, vec![addr], Duration::from_secs(10));
+    assert!(relay.offer_seeds(now));
+    assert!(relay.candidates.contains_key(&seed));
+    relay.prune(now + Duration::from_secs(11));
+    assert!(!relay.candidates.contains_key(&seed));
+    assert!(!relay.offer_seeds(now + Duration::from_secs(11)));
+}
+
+#[test]
+fn accepted_listener_close_removes_relay_and_published_address() {
+    use libp2p::core::transport::ListenerId;
+
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let peer = PeerId::random();
+    let listener = ListenerId::next();
+    relay.pending.insert(listener, peer);
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{peer}/p2p-circuit")
+        .parse()
+        .unwrap();
+    let second: Multiaddr = format!("/ip4/127.0.0.1/tcp/2/p2p/{peer}/p2p-circuit")
+        .parse()
+        .unwrap();
+    assert_eq!(relay.on_reserved(listener, addr.clone()), Some(peer));
+    assert_eq!(relay.on_reserved(listener, second.clone()), Some(peer));
+    assert!(relay.relays.contains_key(&peer));
+    assert_eq!(relay.published(), &[addr, second]);
+
+    match relay.on_listener_closed(listener, true) {
+        Some(ClosedListener::Removed(removed)) => assert_eq!(removed, peer),
+        _ => panic!("accepted listener close must report the removed relay"),
+    }
+    assert!(!relay.relays.contains_key(&peer));
+    assert!(relay.published().is_empty());
+}
+
+#[test]
+fn refused_reservation_backs_off_but_dial_failure_does_not() {
+    use libp2p::core::transport::ListenerId;
+
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let refused = PeerId::random();
+    let refused_listener = ListenerId::next();
+    relay.pending.insert(refused_listener, refused);
+    assert!(matches!(
+        relay.on_listener_closed(refused_listener, true),
+        Some(ClosedListener::Failed(peer)) if peer == refused
+    ));
+    assert!(relay.backoff.contains_key(&refused));
+
+    let unreachable = PeerId::random();
+    let unreachable_listener = ListenerId::next();
+    relay.pending.insert(unreachable_listener, unreachable);
+    assert!(matches!(
+        relay.on_listener_closed(unreachable_listener, false),
+        Some(ClosedListener::Failed(peer)) if peer == unreachable
+    ));
+    assert!(!relay.backoff.contains_key(&unreachable));
+}
+
+#[test]
+fn relay_disconnect_clears_accepted_listener_state() {
+    use libp2p::core::transport::ListenerId;
+
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let peer = PeerId::random();
+    let listener = ListenerId::next();
+    relay.pending.insert(listener, peer);
+    let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{peer}/p2p-circuit")
+        .parse()
+        .unwrap();
+    relay.on_reserved(listener, addr);
+    assert!(relay.on_relay_disconnected(peer));
+    assert!(relay.published().is_empty());
+    assert!(relay.on_listener_closed(listener, false).is_none());
+}
+
+#[test]
+fn seed_dirty_bypasses_interval_only_until_offered() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let addr: Multiaddr = "/ip4/127.0.0.1/tcp/4".parse().unwrap();
+    relay.add_seed(seed, vec![addr]);
+    assert!(relay.seed_dirty);
+    assert!(relay.offer_seeds(now));
+    relay.seed_dirty = false;
+    assert!(!relay.offer_seeds(now));
 }
 
 // The two candidate-count setters clamp against each other, and a public field

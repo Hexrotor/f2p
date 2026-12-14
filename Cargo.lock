@@ -877,6 +877,7 @@ dependencies = [
  "prost",
  "rand",
  "sha2",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2084,8 +2085,6 @@ dependencies = [
 [[package]]
 name = "libp2p-tcp"
 version = "0.45.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e753c9e69fec40b3687e38a25e34fc5dfa9c6d0e29614c9b4d28ee7dc8c32a7a"
 dependencies = [
  "futures",
  "futures-timer",

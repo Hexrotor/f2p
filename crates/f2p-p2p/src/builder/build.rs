@@ -16,6 +16,14 @@ fn quic_config(mut config: libp2p::quic::Config) -> libp2p::quic::Config {
     config
 }
 
+fn tcp_config() -> libp2p::tcp::Config {
+    // 30 s keepalive probes detect dead peers; linger 0 closes with a reset
+    // instead of waiting in TIME_WAIT.
+    libp2p::tcp::Config::default()
+        .keepalive(Some(Duration::from_secs(30)))
+        .linger(Some(Duration::ZERO))
+}
+
 impl NodeBuilder {
     pub async fn build(mut self) -> Result<crate::node_handle::Node> {
         let local_peer_id = PeerId::from(self.keypair.public());
@@ -54,7 +62,7 @@ impl NodeBuilder {
         let mut swarm = SwarmBuilder::with_existing_identity(self.keypair)
             .with_tokio()
             .with_tcp(
-                libp2p::tcp::Config::default(),
+                tcp_config(),
                 (libp2p::tls::Config::new, libp2p::noise::Config::new),
                 move || yamux_config.clone(),
             )

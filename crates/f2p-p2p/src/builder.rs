@@ -222,8 +222,9 @@ impl NodeBuilder {
     /// Enable AutoRelay with the given configuration.
     ///
     /// AutoRelay keeps a few circuit-relay reservations so the node stays
-    /// reachable from behind NAT. Candidates come from the DHT, the default
-    /// peer source.
+    /// reachable from behind NAT. Configured peer addresses (as added through
+    /// [`crate::Node::add_address`]) are offered first, then candidates are
+    /// discovered from the DHT.
     pub fn enable_autorelay(mut self, cfg: crate::AutoRelayConfig) -> Self {
         self.autorelay = Some(cfg);
         self

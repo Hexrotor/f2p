@@ -73,11 +73,10 @@ pub enum Event {
     },
     OutboundCircuitEstablished {
         relay_peer_id: PeerId,
-        /// The peer at the far end of the circuit. go attaches the limit to
-        /// the circuit connection before it exists
-        /// (`circuitv2/client/dial.go:183-189`); here the connection is made by
-        /// the transport, so the recipient needs the destination to pair the
-        /// limit with the established connection.
+        /// The peer at the far end of the circuit. The limit cannot be attached
+        /// to the circuit connection before it exists, because the connection
+        /// is created by the transport; the recipient needs the destination to
+        /// pair the limit with the established connection.
         dst_peer_id: PeerId,
         limit: Option<protocol::Limit>,
     },
@@ -284,34 +283,19 @@ impl NetworkBehaviour for Behaviour {
             FromSwarm::ListenerClosed(listener_closed) => self.on_listener_closed(listener_closed),
             FromSwarm::DialFailure(DialFailure {
                 connection_id,
-                error,
                 ..
             }) => {
-                // go's `dial_worker` retries a peer on its next address and only
-                // reports failure once every address is exhausted
-                // (`dial_worker.go:368-375`: backoff is per address, and
-                // `dialSync` only completes the caller when the worker gives
-                // up). rust reports one `DialFailure` per *attempt*, so the
-                // reservation/circuit command must survive an address failure —
-                // dropping it here is what turned an ordinary per-address error
-                // into `ResponseFromBehaviourCanceled` for every address routed
-                // through the relay, and into a lost reservation.
-                //
-                // `DialError::Aborted` is the swarm giving up on the whole
-                // dial (e.g. a peer-id mismatch on every address); that one is
-                // terminal and must clear the pending command.
-                let terminal = matches!(
-                    error,
-                    libp2p_swarm::DialError::Aborted
-                        | libp2p_swarm::DialError::WrongPeerId { .. }
-                        | libp2p_swarm::DialError::NoAddresses
-                        | libp2p_swarm::DialError::LocalPeerId { .. }
-                        | libp2p_swarm::DialError::Denied { .. }
-                );
-                if terminal {
-                    self.reservation_addresses.remove(&connection_id);
-                    self.pending_handler_commands.remove(&connection_id);
-                }
+                // Every `DialFailure` reported by the swarm is terminal for
+                // this connection id: the concurrent dialer reports one
+                // `Transport(_)` failure only after every address has failed.
+                // Keeping the pending command or reservation entry here leaks
+                // the reservation's listener channel (its `to_listener`
+                // sender), so the listener never closes and the pending
+                // reservation is never released. Drop both entries on every
+                // failure; dropping `to_listener` closes the transport
+                // listener, which is the signal the caller observes.
+                self.reservation_addresses.remove(&connection_id);
+                self.pending_handler_commands.remove(&connection_id);
             }
             _ => {}
         }
@@ -408,14 +392,14 @@ impl NetworkBehaviour for Behaviour {
                         let opts = DialOpts::peer_id(relay_peer_id)
                             .addresses(vec![relay_addr.clone()])
                             .extend_addresses_through_behaviour()
-                            // go: the relay dial is retried per address by
-                            // `dial_worker` and is never rejected because
-                            // something else (the DHT, identify, a peer's own
-                            // connection attempt) is already dialling the
-                            // relay. rust's default `DisconnectedAndNotDialing`
-                            // turns that race into `DialPeerConditionFalse`,
-                            // and `on_swarm_event(DialFailure)` below would
-                            // drop the reservation's `to_listener`.
+                            // The relay dial is retried per address and is
+                            // never rejected because something else (the DHT,
+                            // identify, a peer's own connection attempt) is
+                            // already dialing the relay. The default
+                            // `DisconnectedAndNotDialing` condition turns that
+                            // race into `DialPeerConditionFalse`, and
+                            // `on_swarm_event(DialFailure)` below would drop
+                            // the reservation's `to_listener`.
                             .condition(dial_opts::PeerCondition::Always)
                             .build();
                         let relayed_connection_id = opts.connection_id();
@@ -465,11 +449,10 @@ impl NetworkBehaviour for Behaviour {
                             .extend_addresses_through_behaviour()
                             // Same reason as the reservation dial above: a
                             // circuit request must wait for an in-flight relay
-                            // dial, not be rejected by it. go's `dialSync`
-                            // (`swarm_dial.go:597-660`) makes every caller wait
-                            // on one `dialResult`; rejecting here drops
-                            // `send_back`, which the transport reports as
-                            // `ResponseFromBehaviourCanceled` for *every*
+                            // dial, not be rejected by it. Concurrent callers
+                            // must share the in-flight dial; rejecting here
+                            // drops `send_back`, which the transport reports
+                            // as `ResponseFromBehaviourCanceled` for *every*
                             // address routed through this relay.
                             .condition(dial_opts::PeerCondition::Always)
                             .build();
@@ -504,13 +487,11 @@ impl NetworkBehaviour for Behaviour {
 /// Internally, this uses a stream to the relay.
 pub struct Connection {
     pub(crate) state: ConnectionState,
-    /// The limit the relay imposed on this circuit, i.e. go's
-    /// `Conn.Stat().Limited` (`circuitv2/client/dial.go:183-189`).
+    /// The limit the relay imposed on this circuit.
     ///
     /// `Some` exactly when the relay's `CONNECT` reply carried a `Limit`
-    /// message. A relay started with `WithInfiniteLimits()` sends none
-    /// (`circuitv2/relay/options.go:38-42`), and go then reports
-    /// `Limited == false` while the connection still rides the circuit.
+    /// message. A relay configured with infinite limits sends none, in which
+    /// case the connection still rides the circuit but has no explicit limit.
     ///
     /// Kept on the connection rather than reported separately because the
     /// recipient of the connection is the only thing that can pair it with the
@@ -523,8 +504,8 @@ impl Connection {
     ///
     /// Unused by this crate (the limit is reported through
     /// `Event::OutboundCircuitEstablished` / `InboundCircuitEstablished`
-    /// instead), but kept public so a downstream can read the same value go
-    /// stores in `Stats.Extra`.
+    /// instead), but kept public so a downstream consumer can read it from
+    /// the connection.
     #[allow(dead_code)]
     pub fn limit(&self) -> Option<protocol::Limit> {
         self.limit.clone()

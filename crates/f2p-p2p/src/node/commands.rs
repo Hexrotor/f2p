@@ -285,6 +285,9 @@ pub(crate) fn handle_command(
             // address cache, so both halves are cleared.
             state.peerstore.remove(&peer);
             swarm.behaviour_mut().kad.clear_cached_addresses(&peer);
+            if let Some(ar) = state.autorelay.as_mut() {
+                ar.remove_seed(peer);
+            }
             let _ = reply.send(());
         }
         Command::RoutingTablePeers { reply } => {
@@ -407,6 +410,10 @@ pub(crate) fn handle_command(
             }
             if peer_id != *swarm.local_peer_id() {
                 state.seeds.insert(peer_id);
+                let addrs = state.live_peer_addrs(&peer_id);
+                if let Some(ar) = state.autorelay.as_mut() {
+                    ar.add_seed(peer_id, addrs);
+                }
             }
             let _ = reply.send(Ok(()));
         }
@@ -417,6 +424,10 @@ pub(crate) fn handle_command(
             }
             if peer_id != *swarm.local_peer_id() {
                 state.seeds.insert(peer_id);
+                let addrs = state.live_peer_addrs(&peer_id);
+                if let Some(ar) = state.autorelay.as_mut() {
+                    ar.add_seed_with_ttl(peer_id, addrs, ttl);
+                }
             }
             let _ = reply.send(Ok(()));
         }

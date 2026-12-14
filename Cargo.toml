@@ -25,6 +25,7 @@ libp2p-identify = { path = "crates/f2p-p2p/vendor/libp2p-identify" }
 libp2p-autonat = { path = "crates/f2p-p2p/vendor/libp2p-autonat" }
 libp2p-quic = { path = "crates/f2p-p2p/vendor/libp2p-quic" }
 libp2p-relay = { path = "crates/f2p-p2p/vendor/libp2p-relay" }
+libp2p-tcp = { path = "crates/f2p-p2p/vendor/libp2p-tcp" }
 yamux = { path = "crates/f2p-p2p/vendor/yamux" }
 libp2p-yamux = { path = "crates/f2p-p2p/vendor/libp2p-yamux" }
 

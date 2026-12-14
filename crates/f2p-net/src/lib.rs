@@ -17,6 +17,12 @@ const AUTORELAY_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const AUTORELAY_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 const AUTORELAY_DESIRED: usize = 3;
 const AUTORELAY_MIN_CANDIDATES: usize = 1;
+/// Public-DHT maintenance profile. A 30-minute refresh with the CPL walk
+/// capped at CPL 7 limits idle routing-table traffic; the self-query still
+/// runs on every pass, so the node remains discoverable. Private-prefix hosts
+/// use `DhtConfig::private` instead.
+const PUBLIC_DHT_REFRESH: Duration = Duration::from_secs(30 * 60);
+const PUBLIC_DHT_REFRESH_CPL: usize = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -36,9 +42,21 @@ pub use multiaddr::{Multiaddr, Protocol};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Discovery settings for a host. Production uses the public defaults;
-/// tests and closed deployments can supply their own bootstrap peers and DHT
-/// namespace.
+/// Compact peer ID used in logs and summaries.
+pub fn short_peer_id(peer: &PeerId) -> String {
+    let text = peer.to_string();
+    if text.len() <= 10 {
+        format!("<peer.ID {text}>")
+    } else if text.is_ascii() {
+        format!("<peer.ID {}*{}>", &text[..2], &text[text.len() - 6..])
+    } else {
+        format!("<peer.ID {text}>")
+    }
+}
+
+/// Discovery settings for a host. The default uses the public DHT with a
+/// maintenance profile tuned for low idle traffic. Test harnesses can supply
+/// isolated bootstrap peers and a local DHT namespace.
 #[derive(Clone)]
 pub struct HostOptions {
     pub bootstrap: Vec<PeerInfo>,
@@ -47,9 +65,12 @@ pub struct HostOptions {
 
 impl Default for HostOptions {
     fn default() -> Self {
+        let mut dht = DhtConfig::public();
+        dht.refresh_interval = PUBLIC_DHT_REFRESH;
+        dht.refresh_cpl_limit = PUBLIC_DHT_REFRESH_CPL;
         Self {
             bootstrap: f2p_p2p::default_bootstrap_peers(),
-            dht: DhtConfig::public(),
+            dht,
         }
     }
 }
@@ -79,6 +100,13 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
         .nat_port_map()
         .hole_punching(true)
         .dht_config(options.dht.clone());
+
+    tracing::info!(
+        low = CONNECTION_LOW,
+        high = CONNECTION_HIGH,
+        "Connection manager enabled"
+    );
+    tracing::info!("Resource manager enabled (auto-scaled limits)");
 
     // The server keeps circuits reserved so clients that cannot reach it
     // directly still have a signaling path. The client does not reserve any.
@@ -178,6 +206,35 @@ mod tests {
         let (usable, skipped) = usable_listen_addrs(&configured);
         assert_eq!(usable.len(), 1);
         assert_eq!(skipped, vec!["not-a-multiaddr"]);
+    }
+
+    #[test]
+    fn public_dht_profile_caps_idle_refresh_traffic() {
+        let options = HostOptions::default();
+        assert_eq!(options.dht.refresh_interval, PUBLIC_DHT_REFRESH);
+        assert_eq!(options.dht.refresh_cpl_limit, PUBLIC_DHT_REFRESH_CPL);
+        assert_eq!(options.dht.bucket_size, 20);
+        assert_eq!(options.dht.concurrency, 10);
+        assert_eq!(options.dht.resiliency, 3);
+        assert!(options.dht.protocol_prefix.is_empty());
+        assert!(!options.dht.server_mode && !options.dht.client_mode);
+
+        // The reusable library profile keeps its default cadence and walk cap.
+        let library = DhtConfig::public();
+        assert_eq!(library.refresh_interval, Duration::from_secs(10 * 60));
+        assert_eq!(library.refresh_cpl_limit, 0);
+    }
+
+    #[test]
+    fn short_peer_id_keeps_the_first_and_last_characters() {
+        let peer: PeerId = "12D3KooWQpZc9xjwHbnjQQLX8Ynr64ZEHWk5snUMW8qDjtmLVF9W"
+            .parse()
+            .unwrap();
+        let text = peer.to_string();
+        assert_eq!(
+            short_peer_id(&peer),
+            format!("<peer.ID 12*{}>", &text[text.len() - 6..])
+        );
     }
 
     #[test]

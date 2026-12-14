@@ -415,12 +415,25 @@ pub(crate) fn handle_event(
             // With an addrs factory installed, identify must advertise the
             // same set `host_addrs()` returns.
             super::refresh_advertised_addrs(swarm, state);
-            if let Some(ar) = state.autorelay.as_mut() {
-                let peer = ar.pending_peer(listener_id);
-                let connected = peer.is_some_and(|p| swarm.is_connected(&p));
-                if let Some(peer) = ar.on_listener_closed(listener_id, connected) {
+            let refused = reason.is_err();
+            let closed = state
+                .autorelay
+                .as_mut()
+                .and_then(|ar| ar.on_listener_closed(listener_id, refused));
+            match closed {
+                Some(crate::autorelay::ClosedListener::Failed(peer)) => {
                     tracing::debug!(relay = %peer, reason = ?reason, "relay reservation failed");
                 }
+                Some(crate::autorelay::ClosedListener::Removed(peer)) => {
+                    tracing::debug!(relay = %peer, reason = ?reason, "relay reservation ended");
+                    if let Some(tags) = state.protected.get_mut(&peer) {
+                        tags.remove(AUTORELAY_TAG);
+                        if tags.is_empty() {
+                            state.protected.remove(&peer);
+                        }
+                    }
+                }
+                None => {}
             }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
