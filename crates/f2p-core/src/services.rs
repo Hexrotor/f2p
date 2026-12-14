@@ -194,6 +194,12 @@ pub async fn verify_services(
                 "Service verified successfully"
             );
             compression.insert((service.name.clone(), protocol.clone()), compress);
+            tracing::debug!(
+                service = %service_name,
+                protocol = %protocol_label,
+                zstd = compress,
+                "Cached service compression decision"
+            );
             verified += 1;
         }
     }

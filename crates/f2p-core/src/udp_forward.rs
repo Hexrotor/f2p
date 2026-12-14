@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashMap,
+    io::ErrorKind,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -84,6 +85,17 @@ pub(crate) fn spawn_udp_listener(
             };
             let (length, remote) = match received {
                 Ok(value) => value,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::Interrupted
+                            | ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "local UDP receive failed");
                     tokio::select! {

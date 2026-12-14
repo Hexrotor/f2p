@@ -35,23 +35,31 @@ pub enum Error {
 
 pub use f2p_p2p::{
     ConnInfo, DhtConfig, Error as P2pError, InboundStream, InboundStreams, Node, PeerInfo,
-    RelayPolicy, Stream,
+    RelayPolicy, Stream, short_peer_id,
 };
 pub use libp2p::PeerId;
 pub use multiaddr::{Multiaddr, Protocol};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Compact peer ID used in logs and summaries.
-pub fn short_peer_id(peer: &PeerId) -> String {
-    let text = peer.to_string();
-    if text.len() <= 10 {
-        format!("<peer.ID {text}>")
-    } else if text.is_ascii() {
-        format!("<peer.ID {}*{}>", &text[..2], &text[text.len() - 6..])
-    } else {
-        format!("<peer.ID {text}>")
+/// Formats a multiaddr for logs, shortening every embedded peer ID.
+pub fn short_multiaddr(addr: &Multiaddr) -> String {
+    let mut out = String::new();
+    for protocol in addr.iter() {
+        match protocol {
+            Protocol::P2p(peer) => {
+                out.push_str("/p2p/");
+                out.push_str(&short_peer_id(&peer));
+            }
+            other => out.push_str(&other.to_string()),
+        }
     }
+    out
+}
+
+/// Formats a list of multiaddrs for logs with shortened peer IDs.
+pub fn short_multiaddrs(addrs: &[Multiaddr]) -> Vec<String> {
+    addrs.iter().map(short_multiaddr).collect()
 }
 
 /// Discovery settings for a host. The default uses the public DHT with a
@@ -86,8 +94,15 @@ pub async fn build(config: &Config) -> Result<Node> {
 pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> {
     let keypair = config.identity_keypair()?;
     let (listen_addrs, skipped) = usable_listen_addrs(&config.common.listen);
-    for address in &skipped {
-        tracing::warn!(address, "listen address uses an unsupported transport");
+    for skipped in &skipped {
+        match skipped {
+            SkippedListen::Invalid { raw, error } => {
+                tracing::warn!(address = %raw, %error, "Invalid listen address");
+            }
+            SkippedListen::Unsupported { raw } => {
+                tracing::warn!(address = %raw, "listen address uses an unsupported transport");
+            }
+        }
     }
 
     let mut builder = Node::builder()
@@ -126,19 +141,32 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
     Ok(node)
 }
 
+/// A configured listen entry that could not be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkippedListen {
+    Invalid { raw: String, error: String },
+    Unsupported { raw: String },
+}
+
 /// Parses configured listen addresses and drops transports this build does
 /// not provide. Invalid strings and unsupported transports are returned in the
 /// second value so the caller can report them.
-pub fn usable_listen_addrs(configured: &[String]) -> (Vec<Multiaddr>, Vec<String>) {
+pub fn usable_listen_addrs(configured: &[String]) -> (Vec<Multiaddr>, Vec<SkippedListen>) {
     let mut usable = Vec::new();
     let mut skipped = Vec::new();
     for raw in configured {
-        let Ok(address) = raw.parse::<Multiaddr>() else {
-            skipped.push(raw.clone());
-            continue;
+        let address = match raw.parse::<Multiaddr>() {
+            Ok(address) => address,
+            Err(error) => {
+                skipped.push(SkippedListen::Invalid {
+                    raw: raw.clone(),
+                    error: error.to_string(),
+                });
+                continue;
+            }
         };
         if address.iter().any(is_unsupported_transport) {
-            skipped.push(raw.clone());
+            skipped.push(SkippedListen::Unsupported { raw: raw.clone() });
         } else {
             usable.push(address);
         }
@@ -195,6 +223,11 @@ mod tests {
         let (usable, skipped) = usable_listen_addrs(&configured);
         assert_eq!(usable.len(), 1);
         assert_eq!(skipped.len(), 2);
+        assert!(
+            skipped
+                .iter()
+                .all(|entry| matches!(entry, SkippedListen::Unsupported { .. }))
+        );
     }
 
     #[test]
@@ -205,7 +238,13 @@ mod tests {
         ];
         let (usable, skipped) = usable_listen_addrs(&configured);
         assert_eq!(usable.len(), 1);
-        assert_eq!(skipped, vec!["not-a-multiaddr"]);
+        match skipped.as_slice() {
+            [SkippedListen::Invalid { raw, error }] => {
+                assert_eq!(raw, "not-a-multiaddr");
+                assert!(!error.is_empty());
+            }
+            other => panic!("unexpected skipped entries: {other:?}"),
+        }
     }
 
     #[test]
@@ -235,6 +274,32 @@ mod tests {
             short_peer_id(&peer),
             format!("<peer.ID 12*{}>", &text[text.len() - 6..])
         );
+    }
+
+    #[test]
+    fn short_multiaddr_shortens_every_peer_id() {
+        let relay: PeerId = "12D3KooWQpZc9xjwHbnjQQLX8Ynr64ZEHWk5snUMW8qDjtmLVF9W"
+            .parse()
+            .unwrap();
+        let server: PeerId = "12D3KooWB8vQcyFuL1W3dHEA1QyHGtFSZCRHM5yVNjgUZkmMUY3L"
+            .parse()
+            .unwrap();
+        let address: Multiaddr =
+            format!("/ip4/95.216.71.205/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{server}")
+                .parse()
+                .unwrap();
+        let text = short_multiaddr(&address);
+        assert_eq!(
+            text,
+            format!(
+                "/ip4/95.216.71.205/tcp/4001/p2p/{}/p2p-circuit/p2p/{}",
+                short_peer_id(&relay),
+                short_peer_id(&server)
+            )
+        );
+        assert!(!text.contains(&relay.to_string()));
+        assert!(!text.contains(&server.to_string()));
+        assert_eq!(short_multiaddrs(&[address]), vec![text]);
     }
 
     #[test]

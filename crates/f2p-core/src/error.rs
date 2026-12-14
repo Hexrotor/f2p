@@ -64,33 +64,36 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Invisible formatting characters that must not pass through a log or
+/// terminal unchanged.
+pub fn is_unsafe_format_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 /// Escapes control characters and bidi format characters from text supplied
 /// by a peer before it reaches logs or a terminal. Printable non-ASCII text is
 /// kept as-is so service names stay readable.
 pub(crate) fn sanitized(text: &str) -> String {
     const MAX_CHARS: usize = 256;
 
-    fn unsafe_format(character: char) -> bool {
-        matches!(
-            character,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
-    }
     let mut out = String::with_capacity(text.len().min(MAX_CHARS));
     let mut written = 0usize;
     for character in text.chars() {
         if written >= MAX_CHARS {
             break;
         }
-        if character.is_control() || unsafe_format(character) {
+        if character.is_control() || is_unsafe_format_character(character) {
             for escaped in character.escape_default() {
                 if written >= MAX_CHARS {
                     break;

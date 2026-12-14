@@ -16,6 +16,7 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub const CLIENT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_MISSED_ACKS: u8 = 2;
 const SHUTDOWN_NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
+const SHUTDOWN_DRAIN: Duration = Duration::from_millis(100);
 const SERVICE_FAILURE_BASE: Duration = Duration::from_millis(250);
 const SERVICE_FAILURE_MAX: Duration = Duration::from_secs(1);
 
@@ -54,11 +55,17 @@ pub async fn run_server(
         tokio::select! {
             _ = cancel.cancelled() => {
                 tracing::info!(client = %client, "Notifying client of server shutdown");
-                let _ = tokio::time::timeout(
-                    SHUTDOWN_NOTIFY_TIMEOUT,
-                    control.send(&shutdown(MessageType::ServerShutdown, "server shutting down")),
-                )
+                let _ = tokio::time::timeout(SHUTDOWN_NOTIFY_TIMEOUT, async {
+                    if control
+                        .send(&shutdown(MessageType::ServerShutdown, "server shutting down"))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = control.shutdown().await;
+                    }
+                })
                 .await;
+                sleep(SHUTDOWN_DRAIN).await;
                 return Ok(());
             }
             _ = ticker.tick() => {
@@ -91,7 +98,7 @@ pub async fn run_server(
                     Some(MessageType::ServiceRequest) => {
                         let service = sanitized(&message.service_name);
                         let protocol = sanitized(&message.protocol);
-                        tracing::debug!(
+                        tracing::info!(
                             client = %client,
                             service = %service,
                             protocol = %protocol,
@@ -99,7 +106,7 @@ pub async fn run_server(
                         );
                         let decision = registry.validate(&message);
                         if let ServiceDecision::Rejected { code, message: reason } = &decision {
-                            tracing::debug!(
+                            tracing::warn!(
                                 client = %client,
                                 service = %service,
                                 protocol = %protocol,
@@ -152,26 +159,48 @@ pub async fn run_server(
 
 /// Runs the client's side of an authenticated control stream. Any server
 /// silence beyond the deadline is treated as a dead session.
-pub async fn run_client(control: &mut ControlStream, cancel: &CancellationToken) -> Result<()> {
+pub async fn run_client(
+    control: &mut ControlStream,
+    cancel: &CancellationToken,
+    server: &str,
+) -> Result<()> {
     let mut deadline = Instant::now() + CLIENT_HEARTBEAT_TIMEOUT;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = tokio::time::timeout(
-                    SHUTDOWN_NOTIFY_TIMEOUT,
-                    control.send(&shutdown(MessageType::ClientShutdown, "client shutting down")),
-                )
+                let _ = tokio::time::timeout(SHUTDOWN_NOTIFY_TIMEOUT, async {
+                    if control
+                        .send(&shutdown(MessageType::ClientShutdown, "client shutting down"))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = control.shutdown().await;
+                    }
+                })
                 .await;
+                sleep(SHUTDOWN_DRAIN).await;
                 return Ok(());
             }
-            _ = sleep_until(deadline) => return Err(Error::HeartbeatTimeout),
+            _ = sleep_until(deadline) => {
+                tracing::warn!(server = %server, "Heartbeat timeout, closing control stream to reconnect");
+                return Err(Error::HeartbeatTimeout);
+            }
             message = control.recv() => {
-                let message = message?;
+                let message = match message {
+                    Ok(message) => message,
+                    Err(error) => {
+                        tracing::error!(server = %server, %error, "Control stream dispatcher error");
+                        return Err(error);
+                    }
+                };
                 match message.message_type() {
                     Some(MessageType::Heartbeat) => {
                         deadline = Instant::now() + CLIENT_HEARTBEAT_TIMEOUT;
-                        if message.message == "ping" {
-                            control.send(&heartbeat("pong")).await?;
+                        if message.message == "ping"
+                            && let Err(error) = control.send(&heartbeat("pong")).await
+                        {
+                            tracing::error!(server = %server, %error, "Failed to send heartbeat ack");
+                            return Err(error);
                         }
                     }
                     Some(MessageType::ServerShutdown) => {
@@ -197,7 +226,7 @@ mod tests {
         let mut server = ControlStream::new(a);
         let mut client = ControlStream::new(b);
         let cancel = CancellationToken::new();
-        let client_task = run_client(&mut client, &cancel);
+        let client_task = run_client(&mut client, &cancel, "test");
         let server_task = async {
             server.send(&heartbeat("ping")).await.unwrap();
             let pong = server.recv().await.unwrap();

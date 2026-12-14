@@ -9,6 +9,7 @@ pub mod error;
 pub mod heartbeat;
 pub mod holepunch;
 pub mod proxy;
+mod scan_limit;
 pub mod server;
 pub mod services;
 pub mod udp;

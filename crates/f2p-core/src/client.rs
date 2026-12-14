@@ -27,6 +27,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tokio_util::{compat::FuturesAsyncReadCompatExt, sync::CancellationToken};
+use zeroize::Zeroizing;
 
 use crate::{
     auth,
@@ -84,7 +85,8 @@ pub struct Client {
     options: ClientOptions,
     cancel: CancellationToken,
     nat: Arc<Mutex<Option<NatInfo>>>,
-    prompted_password: Arc<Mutex<Option<String>>>,
+    hard_scans: crate::scan_limit::ScanLimiter,
+    prompted_password: Arc<Mutex<Option<Zeroizing<String>>>>,
     data_limit: Arc<Semaphore>,
 }
 
@@ -136,6 +138,7 @@ impl Client {
             options,
             cancel: CancellationToken::new(),
             nat: Arc::new(Mutex::new(None)),
+            hard_scans: crate::scan_limit::ScanLimiter::new(),
             prompted_password: Arc::new(Mutex::new(None)),
             data_limit: Arc::new(Semaphore::new(MAX_LOCAL_CONNECTIONS)),
         })
@@ -172,7 +175,7 @@ impl Client {
                 Some(addrs) => {
                     tracing::info!(
                         server_id = %server_short,
-                        addresses = ?addrs,
+                        addresses = ?f2p_net::short_multiaddrs(addrs),
                         "Using configured server addresses"
                     );
                     f2p_net::PeerInfo::new(self.server, addrs.clone())
@@ -183,7 +186,7 @@ impl Client {
                         Ok(info) => {
                             tracing::info!(
                                 peer_id = %server_short,
-                                addresses = ?info.addrs,
+                                addresses = ?f2p_net::short_multiaddrs(&info.addrs),
                                 "FindPeer"
                             );
                             info
@@ -199,9 +202,9 @@ impl Client {
                     }
                 }
             };
+            let _ = self.node.clear_backoff(self.server).await;
             self.node.connect_with_deadline(&info, DIAL_TIMEOUT).await?;
         }
-        let _ = self.node.clear_backoff(self.server).await;
         let _ = self.node.tag_peer(self.server, "f2p-server", 100).await;
 
         if self.node.is_relay_connection(self.server).await? {
@@ -262,8 +265,8 @@ impl Client {
             )
             .await?;
         let remote_addr = stream.conn_info().await.ok().flatten().map(|info| {
-            let address = info.remote_addr.to_string();
-            let suffix = format!("/p2p/{}", self.server);
+            let address = f2p_net::short_multiaddr(&info.remote_addr);
+            let suffix = format!("/p2p/{}", f2p_net::short_peer_id(&self.server));
             match address.strip_suffix(&suffix) {
                 Some(trimmed) => trimmed.to_owned(),
                 None => address,
@@ -272,7 +275,7 @@ impl Client {
         let control = ControlStream::from_boxed(Box::new(stream.compat()));
         let (compression, cancel, monitor) = self.establish_control(control).await?;
         match remote_addr {
-            Some(address) => tracing::info!(address = %address, "Connected to server"),
+            Some(address) => tracing::info!(addr = %address, "Connected to server"),
             None => tracing::info!("Connected to server"),
         }
         Ok(Session {
@@ -281,6 +284,7 @@ impl Client {
                 server: self.server,
                 base: self.config.common.protocol.clone(),
             },
+            server: self.server,
             compression: Arc::new(compression),
             params: crate::data::params_from_config(&self.config),
             cancel,
@@ -303,6 +307,7 @@ impl Client {
                 connection: Arc::new(direct.connection),
                 _endpoint: direct.endpoint,
             },
+            server: self.server,
             compression: Arc::new(compression),
             params: crate::data::params_from_config(&self.config),
             cancel,
@@ -319,10 +324,10 @@ impl Client {
         JoinHandle<crate::Result<()>>,
     )> {
         let required = auth::client_wait_for_password(&mut control).await?;
-        let password = if !required {
-            String::new()
+        let password: Zeroizing<String> = if !required {
+            Zeroizing::new(String::new())
         } else if let Some(configured) = self.configured_password() {
-            configured.to_owned()
+            Zeroizing::new(configured.to_owned())
         } else {
             let cached = self
                 .prompted_password
@@ -333,18 +338,24 @@ impl Client {
                 Some(password) => password,
                 None => {
                     let entered = match self.options.password_prompt.as_ref().cloned() {
-                        Some(prompt) => match tokio::task::spawn_blocking(move || prompt()).await {
-                            Ok(Ok(Some(password))) => password,
-                            Ok(Ok(None)) => return Err(Error::PasswordCancelled),
-                            Ok(Err(error)) => {
-                                return Err(Error::PasswordRead(error.to_string()));
+                        Some(prompt) => {
+                            match tokio::task::spawn_blocking(move || {
+                                prompt().map(|password| password.map(Zeroizing::new))
+                            })
+                            .await
+                            {
+                                Ok(Ok(Some(password))) => password,
+                                Ok(Ok(None)) => return Err(Error::PasswordCancelled),
+                                Ok(Err(error)) => {
+                                    return Err(Error::PasswordRead(error.to_string()));
+                                }
+                                Err(error) => {
+                                    return Err(Error::PasswordRead(format!(
+                                        "password prompt task failed: {error}"
+                                    )));
+                                }
                             }
-                            Err(error) => {
-                                return Err(Error::PasswordRead(format!(
-                                    "password prompt task failed: {error}"
-                                )));
-                            }
-                        },
+                        }
                         None => return Err(Error::PasswordRequired),
                     };
                     *self
@@ -355,7 +366,7 @@ impl Client {
                 }
             }
         };
-        let authentication = auth::client_authenticate(&mut control, &password).await;
+        let authentication = auth::client_authenticate(&mut control, password.as_str()).await;
         if matches!(authentication, Err(Error::Authentication(_))) {
             *self
                 .prompted_password
@@ -369,8 +380,10 @@ impl Client {
             services::verify_services(&mut control, &self.config.client.services).await?;
         let cancel = CancellationToken::new();
         let monitor_cancel = cancel.clone();
-        let monitor =
-            tokio::spawn(async move { heartbeat::run_client(&mut control, &monitor_cancel).await });
+        let server_label = f2p_net::short_peer_id(&self.server);
+        let monitor = tokio::spawn(async move {
+            heartbeat::run_client(&mut control, &monitor_cancel, &server_label).await
+        });
         Ok((compression, cancel, monitor))
     }
 
@@ -425,7 +438,7 @@ impl Client {
             client_nat = ?my_nat.nat_type,
             server_nat = ?reply.endpoint.nat_type,
             server_port = reply.endpoint.public_port,
-            window = ?reply.window,
+            server_window = ?reply.window,
             "Signaling complete"
         );
         if !is_safe_punch_target(
@@ -434,6 +447,15 @@ impl Client {
         ) {
             return Err(Error::Protocol(
                 "server returned an unsafe punch target".into(),
+            ));
+        }
+        if reply.method == f2p_proto::signal::PunchMethod::SymToCone
+            && reply.window.is_none()
+            && !my_nat.nat_type.is_symmetric()
+            && !self.hard_scans.allow(reply.endpoint.public_ip)
+        {
+            return Err(Error::Protocol(
+                "too many hard-symmetric punch probes for target".into(),
             ));
         }
 
@@ -525,6 +547,11 @@ impl Client {
 
     async fn detect_nat(&self) -> crate::Result<NatInfo> {
         if let Some(info) = *self.nat.lock().unwrap_or_else(|e| e.into_inner()) {
+            tracing::info!(
+                nat = ?info.nat_type,
+                public = %format!("{}:{}", info.public_ip, info.public_port),
+                "Using cached NAT info"
+            );
             return Ok(info);
         }
         tracing::info!("Detecting NAT type...");
@@ -629,6 +656,7 @@ impl Client {
                     }
                     *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     session.cancel();
+                    let _ = self.node.disconnect(self.server).await;
                 }
                 Err(error) => {
                     // Only interactive users can correct a rejected password on retry.
@@ -696,7 +724,7 @@ impl Client {
                 continue;
             }
             tracing::info!(
-                service = %service.name,
+                name = %service.name,
                 protocols = ?service.protocol,
                 address = %service.local,
                 "Starting local service"
@@ -755,7 +783,7 @@ impl Client {
                         }
                     }
                 } else {
-                    tracing::warn!(service = service.name, protocol, "unknown protocol");
+                    tracing::error!(service = service.name, protocol, "Unsupported protocol");
                 }
             }
         }
@@ -774,6 +802,7 @@ impl Client {
 /// An authenticated control session. Opening a data stream never uses a relay.
 pub struct Session {
     transport: Transport,
+    server: f2p_net::PeerId,
     compression: Arc<HashMap<(String, String), bool>>,
     params: f2p_proto::zstd_frame::ZstdParams,
     cancel: CancellationToken,
@@ -872,6 +901,14 @@ impl Session {
         };
 
         let mut data = DataStream::with_compression(raw, compress, self.params);
+        let service_name = sanitized(&service.name);
+        let protocol_label = sanitized(protocol);
+        data.set_compression_info(
+            "client",
+            &service_name,
+            &f2p_net::short_peer_id(&self.server),
+            &protocol_label,
+        );
         let request = UnifiedMessage {
             r#type: MessageType::ServiceRequest as i32,
             ttl_ms: DEFAULT_TTL_MS,
@@ -907,6 +944,13 @@ impl Session {
                 message: sanitized(&response.message),
             });
         }
+        tracing::debug!(
+            service = %service_name,
+            protocol = %protocol_label,
+            zstd = compress,
+            mode = %self.transport_label(),
+            "Proxying connection"
+        );
         if protocol == "udp" {
             Ok(data.into_datagram())
         } else {
@@ -1001,7 +1045,13 @@ fn spawn_tcp_listener(
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(service = service.name, %error, "data stream failed");
+                        tracing::error!(
+                            service = %service.name,
+                            protocol = "tcp",
+                            server = %f2p_net::short_peer_id(&session.server),
+                            %error,
+                            "Failed to create data stream to server"
+                        );
                     }
                 }
             });

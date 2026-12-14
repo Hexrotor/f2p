@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use f2p_proto::{DEFAULT_TTL_MS, MessageType, UnifiedMessage, read_message_limited, write_message};
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     control::{ControlStream, MAX_CONTROL_MESSAGE},
@@ -45,6 +46,7 @@ fn timeout_response() -> UnifiedMessage {
 
 async fn decide_request(
     request: &UnifiedMessage,
+    password: &str,
     password_hash: &str,
     limit: &tokio::sync::Semaphore,
 ) -> Result<bool> {
@@ -63,14 +65,14 @@ async fn decide_request(
         return Ok(true);
     }
 
-    let password = request.password.clone();
+    let password = Zeroizing::new(password.to_owned());
     let hash = password_hash.to_string();
     let permit = limit
         .acquire()
         .await
         .map_err(|_| Error::Authentication("password verifier unavailable".into()))?;
     let verified =
-        tokio::task::spawn_blocking(move || f2p_config::verify_password(&password, &hash))
+        tokio::task::spawn_blocking(move || f2p_config::verify_password(password.as_str(), &hash))
             .await
             .map_err(|error| Error::Authentication(format!("password verifier failed: {error}")))?;
     drop(permit);
@@ -95,7 +97,7 @@ where
         .await
         .map_err(|_| Error::Timeout("authentication announcement"))??;
 
-    let request = match tokio::time::timeout(
+    let mut request = match tokio::time::timeout(
         AUTH_TIMEOUT,
         read_message_limited(stream, MAX_CONTROL_MESSAGE),
     )
@@ -108,7 +110,8 @@ where
             return Err(Error::Timeout("authentication request"));
         }
     };
-    let accepted = decide_request(&request, password_hash, limit).await?;
+    let password = Zeroizing::new(std::mem::take(&mut request.password));
+    let accepted = decide_request(&request, &password, password_hash, limit).await?;
     tokio::time::timeout(AUTH_TIMEOUT, write_message(stream, &response(accepted)))
         .await
         .map_err(|_| Error::Timeout("authentication response"))??;
@@ -135,11 +138,20 @@ pub async fn client_wait_for_password(control: &mut ControlStream) -> Result<boo
     Ok(message.require_password)
 }
 
+struct PasswordMessage(UnifiedMessage);
+
+impl Drop for PasswordMessage {
+    fn drop(&mut self) {
+        self.0.password.zeroize();
+    }
+}
+
 /// Sends the authentication request and checks the response.
 pub async fn client_authenticate(control: &mut ControlStream, password: &str) -> Result<()> {
     let mut request = control_message(MessageType::AuthRequest);
-    request.password = password.to_string();
-    control.send(&request).await?;
+    request.password = password.to_owned();
+    let request = PasswordMessage(request);
+    control.send(&request.0).await?;
 
     let response = control
         .recv_timeout(AUTH_TIMEOUT)

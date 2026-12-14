@@ -38,8 +38,31 @@ pub struct ZstdDuplex<S> {
     read_pos: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
+    pending_write: Option<PendingWrite>,
     compressor: Option<zstd::bulk::Compressor<'static>>,
     compressed: Vec<u8>,
+    // Frame and byte counters use payload bytes (the frame flag and length
+    // header are excluded), matching the debug summary's ratio definition.
+    // Write counters advance only once the encoded frame has drained.
+    wr_frames: u64,
+    wr_comp_frames: u64,
+    wr_orig_bytes: u64,
+    wr_stored_bytes: u64,
+    rd_frames: u64,
+    rd_comp_frames: u64,
+    rd_orig_bytes: u64,
+    rd_stored_bytes: u64,
+    meta_side: &'static str,
+    meta_service: String,
+    meta_protocol: String,
+    meta_peer: String,
+    summary_logged: bool,
+}
+
+struct PendingWrite {
+    orig_bytes: usize,
+    stored_bytes: usize,
+    compressed: bool,
 }
 
 impl<S> ZstdDuplex<S> {
@@ -55,13 +78,93 @@ impl<S> ZstdDuplex<S> {
             read_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
+            pending_write: None,
             compressor: None,
             compressed: Vec::new(),
+            wr_frames: 0,
+            wr_comp_frames: 0,
+            wr_orig_bytes: 0,
+            wr_stored_bytes: 0,
+            rd_frames: 0,
+            rd_comp_frames: 0,
+            rd_orig_bytes: 0,
+            rd_stored_bytes: 0,
+            meta_side: "",
+            meta_service: String::new(),
+            meta_protocol: String::new(),
+            meta_peer: String::new(),
+            summary_logged: false,
         }
     }
 
-    pub fn into_inner(self) -> S {
-        self.inner
+    fn commit_write_stats(&mut self) {
+        let Some(pending) = self.pending_write.take() else {
+            return;
+        };
+        self.wr_frames += 1;
+        self.wr_orig_bytes += pending.orig_bytes as u64;
+        self.wr_stored_bytes += pending.stored_bytes as u64;
+        if pending.compressed {
+            self.wr_comp_frames += 1;
+        }
+    }
+
+    pub fn set_info(&mut self, side: &'static str, service: &str, peer: &str, protocol: &str) {
+        if !side.is_empty() {
+            self.meta_side = side;
+        }
+        if !service.is_empty() {
+            self.meta_service = service.to_owned();
+        }
+        if !peer.is_empty() {
+            self.meta_peer = peer.to_owned();
+        }
+        if !protocol.is_empty() {
+            self.meta_protocol = protocol.to_owned();
+        }
+    }
+
+    fn emit_summary(&mut self) {
+        if self.summary_logged {
+            return;
+        }
+        self.summary_logged = true;
+        if self.wr_orig_bytes == 0 && self.rd_orig_bytes == 0 {
+            return;
+        }
+        let wr_ratio = if self.wr_orig_bytes > 0 {
+            self.wr_stored_bytes as f64 / self.wr_orig_bytes as f64
+        } else {
+            1.0
+        };
+        let rd_ratio = if self.rd_orig_bytes > 0 {
+            self.rd_stored_bytes as f64 / self.rd_orig_bytes as f64
+        } else {
+            1.0
+        };
+        tracing::debug!(
+            side = self.meta_side,
+            service = %self.meta_service,
+            protocol = %self.meta_protocol,
+            peer = %self.meta_peer,
+            wr_frames = self.wr_frames,
+            wr_comp_frames = self.wr_comp_frames,
+            wr_orig_bytes = self.wr_orig_bytes,
+            wr_stored_bytes = self.wr_stored_bytes,
+            wr_ratio = %format!("{wr_ratio:.3}"),
+            rd_frames = self.rd_frames,
+            rd_comp_frames = self.rd_comp_frames,
+            rd_orig_bytes = self.rd_orig_bytes,
+            rd_stored_bytes = self.rd_stored_bytes,
+            rd_ratio = %format!("{rd_ratio:.3}"),
+            "zstd summary"
+        );
+    }
+}
+
+impl<S> Drop for ZstdDuplex<S> {
+    fn drop(&mut self) {
+        self.emit_summary();
     }
 }
 
@@ -149,11 +252,18 @@ where
                         continue;
                     }
 
-                    if flag & FLAG_COMPRESSED != 0 {
+                    let compressed = flag & FLAG_COMPRESSED != 0;
+                    if compressed {
                         this.read_buf = decode_bounded(&this.payload)?;
                     } else {
                         this.read_buf = std::mem::take(&mut this.payload);
                     }
+                    this.rd_frames += 1;
+                    if compressed {
+                        this.rd_comp_frames += 1;
+                    }
+                    this.rd_orig_bytes += this.read_buf.len() as u64;
+                    this.rd_stored_bytes += len as u64;
                     this.read_pos = 0;
                     this.read_state = ReadState::Flag;
                 }
@@ -186,6 +296,7 @@ where
                 Poll::Pending => return Poll::Pending,
             }
         }
+        this.commit_write_stats();
         this.write_buf.clear();
         this.write_pos = 0;
 
@@ -208,6 +319,14 @@ where
             &mut this.write_buf,
         )
         .map_err(|error| invalid(&error.to_string()))?;
+        this.pending_write = Some(PendingWrite {
+            orig_bytes: chunk_len,
+            stored_bytes: framed_payload_len(&this.write_buf),
+            compressed: this
+                .write_buf
+                .first()
+                .is_some_and(|flag| *flag & FLAG_COMPRESSED != 0),
+        });
         this.write_pos = 0;
 
         // Accept the chunk even if the socket is momentarily full; the frame
@@ -221,6 +340,7 @@ where
             }
         }
         if this.write_pos == this.write_buf.len() {
+            this.commit_write_stats();
             this.write_buf.clear();
             this.write_pos = 0;
         }
@@ -237,6 +357,7 @@ where
                 Poll::Pending => return Poll::Pending,
             }
         }
+        this.commit_write_stats();
         this.write_buf.clear();
         this.write_pos = 0;
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -244,8 +365,28 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.as_mut().poll_flush(cx))?;
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                this.emit_summary();
+                Poll::Ready(result)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
+}
+
+fn framed_payload_len(frame: &[u8]) -> usize {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    for &byte in frame.iter().skip(1) {
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    value
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -300,6 +441,39 @@ mod tests {
         };
         let (_, received) = tokio::join!(write, read);
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn records_frame_and_byte_statistics() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let params = ZstdParams::default();
+        let mut writer = ZstdDuplex::new(a, params);
+        let mut reader = ZstdDuplex::new(b, params);
+        writer.set_info("client", "svc", "peer", "tcp");
+        reader.set_info("server", "svc", "peer", "tcp");
+
+        let small = b"tiny".to_vec();
+        let repeated = vec![b'z'; 8192];
+        let total = small.len() + repeated.len();
+        writer.write_all(&small).await.unwrap();
+        writer.write_all(&repeated).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut decoded = vec![0u8; total];
+        reader.read_exact(&mut decoded).await.unwrap();
+        assert_eq!(decoded[..small.len()], small);
+        assert!(decoded[small.len()..].iter().all(|&byte| byte == b'z'));
+
+        assert_eq!(writer.wr_frames, 2);
+        assert_eq!(writer.wr_comp_frames, 1);
+        assert_eq!(writer.wr_orig_bytes, total as u64);
+        assert!(writer.wr_stored_bytes < total as u64);
+        assert_eq!(reader.rd_frames, 2);
+        assert_eq!(reader.rd_comp_frames, 1);
+        assert_eq!(reader.rd_orig_bytes, total as u64);
+        assert_eq!(reader.rd_stored_bytes, writer.wr_stored_bytes);
+        assert_eq!(writer.meta_side, "client");
+        assert_eq!(reader.meta_side, "server");
     }
 
     #[tokio::test]

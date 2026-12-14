@@ -89,6 +89,12 @@ where
         tid: transaction,
     };
     write_signal(stream, &request.encode(), "signaling request").await?;
+    tracing::info!(
+        nat = ?my_nat.nat_type,
+        public = %format!("{}:{}", my_nat.public_ip, my_nat.public_port),
+        window = ?window,
+        "Sent NAT info to server"
+    );
 
     let mut reply_bytes = [0u8; MSG2_LEN];
     tokio::time::timeout(SIGNAL_TIMEOUT, stream.read_exact(&mut reply_bytes))
@@ -98,6 +104,13 @@ where
     if reply.error {
         return Err(Error::Protocol("server rejected the punch request".into()));
     }
+    tracing::info!(
+        nat = ?reply.endpoint.nat_type,
+        public = %format!("{}:{}", reply.endpoint.public_ip, reply.endpoint.public_port),
+        method = ?reply.method,
+        window = ?reply.window,
+        "Received server NAT info"
+    );
 
     let mut ready_bytes = [0u8; MSG3_LEN];
     tokio::time::timeout(SIGNAL_TIMEOUT, stream.read_exact(&mut ready_bytes))

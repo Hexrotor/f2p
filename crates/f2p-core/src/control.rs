@@ -74,9 +74,13 @@ impl ControlStream {
     }
 
     pub async fn send(&mut self, message: &UnifiedMessage) -> Result<()> {
-        tokio::time::timeout(WRITE_TIMEOUT, write_message(&mut self.writer, message))
-            .await
-            .map_err(|_| Error::Timeout("control write"))??;
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            write_message(&mut self.writer, message).await?;
+            self.writer.flush().await?;
+            Ok::<(), Error>(())
+        })
+        .await
+        .map_err(|_| Error::Timeout("control write"))??;
         Ok(())
     }
 

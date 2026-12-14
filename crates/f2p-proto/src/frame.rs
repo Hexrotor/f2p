@@ -6,6 +6,7 @@
 //! allocating it.
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 use crate::{
     MAX_MESSAGE_SIZE, UnifiedMessage,
@@ -14,7 +15,7 @@ use crate::{
 
 /// Encodes one message, including its 4-byte length prefix.
 pub fn encode_message(message: &UnifiedMessage) -> Result<Vec<u8>> {
-    let body = prost::Message::encode_to_vec(message);
+    let body = Zeroizing::new(prost::Message::encode_to_vec(message));
     if body.len() > MAX_MESSAGE_SIZE {
         return Err(Error::MessageTooLarge {
             size: body.len(),
@@ -23,7 +24,7 @@ pub fn encode_message(message: &UnifiedMessage) -> Result<Vec<u8>> {
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&body);
+    frame.extend_from_slice(body.as_slice());
     Ok(frame)
 }
 
@@ -84,8 +85,8 @@ where
     if declared == 0 {
         return Ok(UnifiedMessage::default());
     }
-    let mut body = Vec::with_capacity(declared.min(64 * 1024));
-    let mut chunk = [0u8; 16 * 1024];
+    let mut body = Zeroizing::new(Vec::with_capacity(declared.min(64 * 1024)));
+    let mut chunk = Zeroizing::new([0u8; 16 * 1024]);
     while body.len() < declared {
         let want = (declared - body.len()).min(chunk.len());
         let read = reader.read(&mut chunk[..want]).await?;
@@ -97,7 +98,7 @@ where
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    decode_body(&body)
+    decode_body(body.as_slice())
 }
 
 /// Writes one frame to an async stream. The caller decides when to flush.
@@ -105,7 +106,7 @@ pub async fn write_message<W>(writer: &mut W, message: &UnifiedMessage) -> Resul
 where
     W: AsyncWrite + Unpin,
 {
-    let body = prost::Message::encode_to_vec(message);
+    let body = Zeroizing::new(prost::Message::encode_to_vec(message));
     if body.len() > MAX_MESSAGE_SIZE {
         return Err(Error::MessageTooLarge {
             size: body.len(),
@@ -113,7 +114,7 @@ where
         });
     }
     writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    writer.write_all(&body).await?;
+    writer.write_all(body.as_slice()).await?;
     Ok(())
 }
 

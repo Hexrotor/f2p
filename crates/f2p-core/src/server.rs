@@ -254,6 +254,7 @@ struct ServerContext {
     punch_slots: Arc<Semaphore>,
     active_punches: Arc<Mutex<HashSet<f2p_net::PeerId>>>,
     relayed_punches: Arc<Mutex<HashMap<f2p_net::PeerId, PunchRateWindow>>>,
+    hard_scans: crate::scan_limit::ScanLimiter,
     direct_slots: Arc<Semaphore>,
     direct_peers: Arc<Mutex<HashMap<f2p_net::PeerId, usize>>>,
 }
@@ -509,6 +510,7 @@ impl Server {
             punch_slots: Arc::new(Semaphore::new(8)),
             active_punches: Arc::new(Mutex::new(HashSet::new())),
             relayed_punches: Arc::new(Mutex::new(HashMap::new())),
+            hard_scans: crate::scan_limit::ScanLimiter::new(),
             direct_slots: Arc::new(Semaphore::new(64)),
             direct_peers: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -553,18 +555,16 @@ impl Server {
                 _ = self.context.cancel.cancelled() => break,
                 Some(inbound) = self.control_rx.recv() => {
                     if inbound.relayed {
+                        let client = f2p_net::short_peer_id(&inbound.peer);
                         tracing::debug!(
-                            peer = %inbound.peer,
+                            client = %client,
                             "rejecting a relayed control stream"
                         );
                         continue;
                     }
                     let client = f2p_net::short_peer_id(&inbound.peer);
-                    tracing::debug!(
-                        client = %client,
-                        addr = %inbound.observed_addr,
-                        "New control stream"
-                    );
+                    let addr = f2p_net::short_multiaddr(&inbound.observed_addr);
+                    tracing::info!(client = %client, addr = %addr, "New control stream");
                     let context = self.context.clone();
                     self.handlers.spawn(async move {
                         let peer = inbound.peer;
@@ -584,7 +584,8 @@ impl Server {
                     let guard = match self.context.begin_signaling(inbound.peer) {
                         Ok(guard) => guard,
                         Err(error) => {
-                            tracing::debug!(peer = %inbound.peer, %error, "rejecting a hole-punch request");
+                            let client = f2p_net::short_peer_id(&inbound.peer);
+                            tracing::debug!(client = %client, %error, "rejecting a hole-punch request");
                             continue;
                         }
                     };
@@ -595,7 +596,15 @@ impl Server {
                         let observed = inbound.observed_addr.clone();
                         let stream = Box::new(inbound.stream.compat());
                         if let Err(error) = handle_signaling(peer, relayed, observed, stream, context, guard).await {
-                            tracing::debug!(%peer, %error, "hole-punch signaling ended");
+                            let client = f2p_net::short_peer_id(&peer);
+                            match &error {
+                                Error::Protocol(_) => {
+                                    tracing::debug!(client = %client, %error, "Signaling rejected");
+                                }
+                                _ => {
+                                    tracing::error!(client = %client, %error, "Signaling failed");
+                                }
+                            }
                         }
                     });
                 }
@@ -605,6 +614,24 @@ impl Server {
                     }
                 }
             }
+        }
+
+        let clients = self
+            .context
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            + self
+                .context
+                .direct_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+        if clients == 0 {
+            tracing::info!("No connected clients to notify");
+        } else {
+            tracing::info!(clients, "Notifying connected clients of server shutdown");
         }
 
         for slot in self
@@ -627,21 +654,29 @@ impl Server {
         }
         // Give control sessions a moment to send their shutdown notice and
         // finish their cleanup before aborting long-lived stream tasks.
-        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
             while self.handlers.join_next().await.is_some() {}
         })
-        .await;
+        .await
+        .is_ok();
         self.handlers.abort_all();
+        if !drained {
+            tracing::warn!(
+                "Shutdown notification drain timed out; aborted remaining session tasks"
+            );
+        } else if clients > 0 {
+            tracing::info!("All shutdown notifications sent");
+        }
         Ok(())
     }
 
     fn spawn_inbound_data(&mut self, inbound: f2p_net::InboundStream, zstd: bool) {
+        let client = f2p_net::short_peer_id(&inbound.peer);
         if inbound.relayed {
-            tracing::debug!(peer = %inbound.peer, "rejecting a relayed data stream");
+            tracing::debug!(client = %client, "rejecting a relayed data stream");
             return;
         }
         let peer = inbound.peer;
-        let client = f2p_net::short_peer_id(&peer);
         let session_cancel = self
             .context
             .sessions
@@ -650,7 +685,7 @@ impl Server {
             .get(&peer)
             .map(|slot| slot.cancel.clone());
         let Some(session_cancel) = session_cancel else {
-            tracing::debug!(
+            tracing::warn!(
                 client = %client,
                 "Rejecting a data stream from an unauthenticated peer"
             );
@@ -704,12 +739,17 @@ async fn run_control_session(
             "Waiting for client authentication"
         );
     }
-    let auth_result = auth::server_authenticate_stream(
-        &mut stream,
-        &context.config.server.password_hash,
-        &context.auth_cpu,
-    )
-    .await;
+    let auth_result = {
+        let authenticate = auth::server_authenticate_stream(
+            &mut stream,
+            &context.config.server.password_hash,
+            &context.auth_cpu,
+        );
+        tokio::select! {
+            _ = context.cancel.cancelled() => return Ok(()),
+            result = authenticate => result,
+        }
+    };
     match auth_result {
         Ok(()) => {
             context.clear_auth_failures(peer);
@@ -721,7 +761,10 @@ async fn run_control_session(
             // cannot immediately retry, and grow the delay per peer.
             let delay = context.record_auth_failure(peer);
             tracing::warn!(client = %client, %error, "Authentication failed");
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = context.cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
             drop(pre_auth);
             return Err(error);
         }
@@ -861,6 +904,7 @@ async fn forward_data(
     let client = f2p_net::short_peer_id(&peer);
     let params = crate::data::params_from_config(&context.config);
     let mut data = DataStream::with_compression(stream, zstd, params);
+    data.set_compression_info("server", "", &client, "");
 
     let request = tokio::time::timeout(
         DATA_HANDSHAKE_TIMEOUT,
@@ -877,6 +921,7 @@ async fn forward_data(
 
     let service = sanitized(&request.service_name);
     let protocol_label = sanitized(&request.protocol);
+    data.set_compression_info("", &service, "", &protocol_label);
     let mut decision = context.registry.validate(&request);
     if let ServiceDecision::Ready { compress, .. } = &decision
         && *compress != zstd
@@ -1037,17 +1082,18 @@ async fn handle_signaling(
     signaling_guard: PeerGuard,
 ) -> crate::Result<()> {
     let client_label = f2p_net::short_peer_id(&peer);
-    tracing::debug!(
+    tracing::info!(
         client = %client_label,
         relayed,
         "Hole punch signaling request"
     );
     let mut client = holepunch::read_client_info(&mut stream).await?;
-    tracing::debug!(
+    tracing::info!(
         client = %client_label,
         nat = ?client.endpoint.nat_type,
         public = %format!("{}:{}", client.endpoint.public_ip, client.endpoint.public_port),
         window = ?client.window,
+        tid = client.tid,
         "Received client NAT info"
     );
     if client.endpoint.public_port == 0 {
@@ -1072,7 +1118,7 @@ async fn handle_signaling(
         }
     }
     let Some(server_nat) = context.nat() else {
-        tracing::debug!(
+        tracing::warn!(
             client = %client_label,
             "NAT not yet detected, rejecting signaling request"
         );
@@ -1104,6 +1150,9 @@ async fn handle_signaling(
         send_error_reply(&mut stream, Some(server_nat), method).await?;
         return Err(Error::Protocol("refusing an unsafe punch target".into()));
     }
+    let hard_scan = method == PunchMethod::SymToCone
+        && server_nat.nat_type.is_cone()
+        && client.window.is_none();
     let permit = match context.punch_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -1138,6 +1187,17 @@ async fn handle_signaling(
         );
         send_error_reply(&mut stream, Some(server_nat), method).await?;
         return Err(Error::Protocol("too many hole-punch requests".into()));
+    }
+    if hard_scan && !context.hard_scans.allow(client.endpoint.public_ip) {
+        tracing::debug!(
+            client = %client_label,
+            target = %client.endpoint.public_ip,
+            "Hard-symmetric probe rate limit reached"
+        );
+        send_error_reply(&mut stream, Some(server_nat), method).await?;
+        return Err(Error::Protocol(
+            "too many hard-symmetric punch requests for target".into(),
+        ));
     }
 
     let token = session_token();
@@ -1211,6 +1271,7 @@ async fn handle_signaling(
     tracing::info!(
         client = %client_label,
         ?method,
+        tid = client.tid,
         "Signaling complete, punch started"
     );
     drop(stream);
@@ -1229,7 +1290,7 @@ async fn handle_signaling(
     )
     .await
     {
-        tracing::warn!(
+        tracing::error!(
             client = %client_label,
             %error,
             "Hole punch or direct QUIC failed"
@@ -1441,7 +1502,7 @@ async fn handle_direct_connection(
 ) -> crate::Result<()> {
     let _direct = direct;
     let client_label = f2p_net::short_peer_id(&peer);
-    tracing::debug!(client = %client_label, "Handling direct QUIC connection");
+    tracing::info!(client = %client_label, "Handling direct QUIC connection");
     let mut control_seen = false;
     let control_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let connection_cancel = CancellationToken::new();
@@ -1490,7 +1551,7 @@ async fn handle_direct_connection(
                 match kind {
                     STREAM_CONTROL => {
                         control_seen = true;
-                        tracing::debug!(client = %client_label, "New QUIC control stream");
+                        tracing::info!(client = %client_label, "New QUIC control stream");
                         // Data stays blocked until this connection's control
                         // stream completes the password handshake.
                         let context = context.clone();

@@ -37,6 +37,18 @@ impl DataStream {
             stream => Self::Datagram(Box::new(DatagramStream::new(Box::new(stream)))),
         }
     }
+
+    pub fn set_compression_info(
+        &mut self,
+        side: &'static str,
+        service: &str,
+        peer: &str,
+        protocol: &str,
+    ) {
+        if let Self::Zstd(stream) = self {
+            stream.set_info(side, service, peer, protocol);
+        }
+    }
 }
 
 /// Zstd parameters from the normalized configuration.
