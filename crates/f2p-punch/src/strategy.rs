@@ -6,6 +6,7 @@
 //! transport and every other socket in an array is closed.
 
 use std::{
+    io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -14,13 +15,14 @@ use f2p_proto::signal::PortWindow;
 use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     net::UdpSocket,
+    sync::Semaphore,
     time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
     error::{Error, Result},
     socket::{
-        CONFIRM_DURATION, CONFIRM_INTERVAL, EASY_PORT_OFFSET, PUNCH_MAX_ROUNDS, PUNCH_ROUND,
+        CONFIRM_DURATION, CONFIRM_INTERVAL, EASY_PORT_OFFSET, PUNCH_PULSE_INTERVAL,
         PUNCH_SEND_INTERVAL, SYM_TO_CONE_SOCKETS, SocketArray, make_punch_packet,
         parse_punch_packet,
     },
@@ -35,11 +37,21 @@ pub struct PunchedSocket {
 /// windows are normally 25-50 ports; anything beyond this is hostile or
 /// misclassified.
 pub const MAX_PUNCH_TARGETS: usize = 64;
-/// Hard cap on datagrams sent by one punch request, across retries.
+/// Hard cap on probe datagrams sent by one punch request. The final
+/// confirmation burst is separate and bounded by `CONFIRM_DURATION`.
 pub const MAX_PUNCH_DATAGRAMS: usize = 4096;
-/// Relayed clients pick their own target address, so the server gives one
-/// request a much smaller send budget.
-pub const RELAYED_PUNCH_DATAGRAMS: usize = 1024;
+/// Relayed requests keep a bounded send budget; 2048 probes with 256 sockets
+/// reach about 99.97% coverage, while the direct 4096 budget reaches 99.99999%.
+pub const RELAYED_PUNCH_DATAGRAMS: usize = 2048;
+const BIRTHDAY_MAX_PROBES: usize = 4096;
+/// 200 probes/second per socket; paced to avoid NAT burst limits and IDS trips.
+const PROBE_INTERVAL: Duration = Duration::from_millis(5);
+/// A known easy-symmetric window is exact; repeat bounded sweeps rather than
+/// spending the full datagram budget on a long flood.
+const WINDOW_SWEEPS: usize = 16;
+/// Bound concurrent 256-socket hard-symmetric arrays below a typical 1024 FD
+/// soft limit; excess attempts wait for a slot.
+static HARD_SYMMETRIC_ARRAY_SLOTS: Semaphore = Semaphore::const_new(2);
 
 impl std::fmt::Debug for PunchedSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,19 +140,26 @@ pub async fn punch_cone_to_cone(
             return Err(Error::Timeout("cone-to-cone punch"));
         }
         let _ = socket.send_to(&packet, peer).await;
-        if let Ok(Ok((length, from))) =
-            timeout(PUNCH_SEND_INTERVAL, socket.recv_from(&mut buffer)).await
-            && parse_punch_packet(&buffer[..length]) == Some(transaction)
-            && from.ip() == peer.ip()
-        {
-            // A peer may have signaled a different endpoint than the socket
-            // it actually punches from. Confirm to the observed source so
-            // both sides open the same mapping.
-            confirm(&socket, &packet, from).await;
-            return Ok(PunchedSocket {
-                socket,
-                remote: from,
-            });
+        match timeout(PUNCH_SEND_INTERVAL, socket.recv_from(&mut buffer)).await {
+            Ok(Ok((length, from)))
+                if parse_punch_packet(&buffer[..length]) == Some(transaction)
+                    && from.ip() == peer.ip() =>
+            {
+                // A peer may have signaled a different endpoint than the socket
+                // it actually punches from. Confirm to the observed source so
+                // both sides open the same mapping.
+                confirm(&socket, &packet, from).await;
+                return Ok(PunchedSocket {
+                    socket,
+                    remote: from,
+                });
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if retryable_recv_error(error.kind()) => {
+                sleep(PUNCH_SEND_INTERVAL).await;
+            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {}
         }
     }
 }
@@ -175,6 +194,26 @@ pub async fn punch_sym_to_cone_with_budget(
     listen_index: Option<usize>,
     budget: usize,
 ) -> Result<PunchedSocket> {
+    let pulse_interval = if array.is_some() {
+        PUNCH_SEND_INTERVAL
+    } else {
+        PUNCH_PULSE_INTERVAL
+    };
+    let started = Instant::now();
+    let _array_permit = if array.is_none() {
+        Some(
+            timeout_at(started + limit, HARD_SYMMETRIC_ARRAY_SLOTS.acquire())
+                .await
+                .map_err(|_| Error::Timeout("hard-symmetric socket slot"))?
+                .map_err(|_| Error::Invalid("hard-symmetric socket limiter closed"))?,
+        )
+    } else {
+        None
+    };
+    let remaining = limit.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(Error::Timeout("hard-symmetric socket slot"));
+    }
     let array = match array {
         Some(array) => array,
         None => SocketArray::bind(SYM_TO_CONE_SOCKETS).await?,
@@ -184,10 +223,11 @@ pub async fn punch_sym_to_cone_with_budget(
         vec![peer],
         peer.ip(),
         transaction,
-        limit,
+        remaining,
         None,
         listen_index,
         budget,
+        pulse_interval,
     )
     .await
 }
@@ -254,14 +294,16 @@ pub async fn punch_both_easy_with_budget(
         agreed,
         listen_index,
         budget,
+        PUNCH_SEND_INTERVAL,
     )
     .await
 }
 
 /// The peer is symmetric and we have a stable mapping: aim at its window when
-/// known, otherwise wait for its socket array. A port-restricted cone cannot
-/// be opened without knowing the peer's mapped port, which is precisely what a
-/// hard-symmetric NAT hides; that case remains unsupported without scanning.
+/// known, otherwise probe random ports across the full range (birthday attack).
+/// Target validation, per-peer and per-target rate limits, and the send budget
+/// bound the scan; it is best-effort because a hit depends on the random
+/// probes matching the peer's current mapped ports.
 pub async fn punch_cone_to_sym(
     socket: UdpSocket,
     peer: SocketAddr,
@@ -293,62 +335,148 @@ pub async fn punch_cone_to_sym_with_budget(
     budget: usize,
 ) -> Result<PunchedSocket> {
     let peer_ip = peer.ip();
-    let packet = make_punch_packet(transaction);
+    if window.is_none() {
+        return punch_cone_to_hard_symmetric(socket, peer_ip, transaction, limit, budget).await;
+    }
     let ports = peer_ports(window, peer_incremental)
         .unwrap_or_else(|| sample_ports(window.base, window.count));
-    let rendezvous = ports.first().copied().unwrap_or(window.base);
+    let Some(rendezvous) = ports.first().copied() else {
+        return Err(Error::Timeout("cone-to-symmetric punch"));
+    };
+    let mut index = 0usize;
+    probe_single_socket(
+        socket,
+        peer_ip,
+        transaction,
+        limit,
+        budget
+            .min(MAX_PUNCH_DATAGRAMS)
+            .min(ports.len().saturating_mul(WINDOW_SWEEPS)),
+        PROBE_INTERVAL,
+        || {
+            let port = ports[index];
+            index = (index + 1) % ports.len();
+            port
+        },
+        |_| SocketAddr::new(peer_ip, rendezvous),
+    )
+    .await
+}
+
+/// Birthday-style probe of a hard-symmetric peer: the peer's array opens
+/// `SYM_TO_CONE_SOCKETS` mappings, while this side sends distinct random target
+/// ports at a bounded rate. The 256-socket / 2048-probe point yields
+/// `1 - exp(-256 * 2048 / 65535) = 99.97%` over a 65535-port space; the direct
+/// 4096-probe budget reaches 99.99999%. Mappings are assumed to live through
+/// the sweep (the symmetric side pulses them every second).
+async fn punch_cone_to_hard_symmetric(
+    socket: UdpSocket,
+    peer_ip: IpAddr,
+    transaction: u32,
+    limit: Duration,
+    budget: usize,
+) -> Result<PunchedSocket> {
+    use rand::seq::SliceRandom;
+    let mut ports: Vec<u16> = (1..=u16::MAX).collect();
+    ports.shuffle(&mut rand::rng());
+    let probe_count = budget.min(BIRTHDAY_MAX_PROBES).min(ports.len());
+    let mut index = 0usize;
+    probe_single_socket(
+        socket,
+        peer_ip,
+        transaction,
+        limit,
+        probe_count,
+        PROBE_INTERVAL,
+        || {
+            let port = ports[index];
+            index = (index + 1) % ports.len();
+            port
+        },
+        |from| from,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_single_socket<N, R>(
+    socket: UdpSocket,
+    peer_ip: IpAddr,
+    transaction: u32,
+    limit: Duration,
+    probe_count: usize,
+    probe_interval: Duration,
+    mut next_port: N,
+    remote_for: R,
+) -> Result<PunchedSocket>
+where
+    N: FnMut() -> u16,
+    R: Fn(SocketAddr) -> SocketAddr,
+{
+    let packet = make_punch_packet(transaction);
     let deadline = Instant::now() + limit;
     let mut buffer = [0u8; 256];
-    let mut budget = budget;
+    let mut sent = 0usize;
+    let mut next_send = Instant::now();
 
-    for _ in 0..PUNCH_MAX_ROUNDS {
-        if Instant::now() >= deadline || budget == 0 {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
-        let round_end = (Instant::now() + PUNCH_ROUND).min(deadline);
-
-        if window.is_none() {
-            // One probe per round opens an address-dependent NAT filter for
-            // the peer's IP. The peer itself sprays from its array, so its
-            // packets reveal the mapped port we should answer.
-            let _ = socket.send_to(&packet, peer).await;
-            budget = budget.saturating_sub(1);
-        } else {
-            for port in &ports {
-                if budget == 0 {
-                    break;
+        if sent < probe_count && now >= next_send {
+            let target = SocketAddr::new(peer_ip, next_port());
+            match socket.send_to(&packet, target).await {
+                Ok(_) => {
+                    sent += 1;
+                    next_send = now + probe_interval;
                 }
-                let target = SocketAddr::new(peer_ip, *port);
-                let _ = socket.send_to(&packet, target).await;
-                budget -= 1;
+                Err(error) if retryable_recv_error(error.kind()) => {
+                    tracing::debug!(%target, %error, "punch probe send failed");
+                    next_send = now + probe_interval;
+                }
+                Err(error) => return Err(error.into()),
             }
+            continue;
         }
-
-        loop {
-            let remaining = round_end.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+        let listen_until = if sent < probe_count {
+            next_send.min(deadline)
+        } else {
+            deadline
+        };
+        let remaining = listen_until.saturating_duration_since(now);
+        if remaining.is_zero() {
+            continue;
+        }
+        match timeout(remaining, socket.recv_from(&mut buffer)).await {
+            Ok(Ok((length, from)))
+                if parse_punch_packet(&buffer[..length]) == Some(transaction)
+                    && from.ip() == peer_ip =>
+            {
+                let remote = remote_for(from);
+                confirm(&socket, &packet, remote).await;
+                return Ok(PunchedSocket { socket, remote });
             }
-            match timeout_at(round_end, socket.recv_from(&mut buffer)).await {
-                Ok(Ok((length, from)))
-                    if parse_punch_packet(&buffer[..length]) == Some(transaction)
-                        && from.ip() == peer_ip =>
-                {
-                    let remote = if window.is_none() {
-                        from
-                    } else {
-                        SocketAddr::new(peer_ip, rendezvous)
-                    };
-                    confirm(&socket, &packet, remote).await;
-                    return Ok(PunchedSocket { socket, remote });
-                }
-                Ok(Ok(_)) => continue,
-                _ => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if retryable_recv_error(error.kind()) => {
+                sleep(Duration::from_millis(1)).await;
             }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {}
         }
     }
 
     Err(Error::Timeout("cone-to-symmetric punch"))
+}
+
+fn retryable_recv_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +489,7 @@ async fn punch_from_array(
     agreed_remote: Option<SocketAddr>,
     listen_index: Option<usize>,
     budget: usize,
+    pulse_interval: Duration,
 ) -> Result<PunchedSocket> {
     if targets.is_empty() {
         return Err(Error::Invalid("the punch target set is empty"));
@@ -369,6 +498,7 @@ async fn punch_from_array(
     let packet = make_punch_packet(transaction);
     let deadline = Instant::now() + limit;
     let mut budget = budget.min(MAX_PUNCH_DATAGRAMS);
+    let mut cursor = 0usize;
 
     if let Some(index) = listen_index {
         let sockets = array.sockets().len();
@@ -377,13 +507,7 @@ async fn punch_from_array(
         }
         let mut buffer = [0u8; 256];
         while Instant::now() < deadline {
-            for target in &targets {
-                if budget < sockets {
-                    break;
-                }
-                array.send_all(&packet, *target).await;
-                budget -= sockets;
-            }
+            send_array_round(&array, &packet, &targets, &mut budget, &mut cursor).await?;
             let round_end = (Instant::now() + PUNCH_SEND_INTERVAL).min(deadline);
             loop {
                 let remaining = round_end.saturating_duration_since(Instant::now());
@@ -405,7 +529,11 @@ async fn punch_from_array(
                         return Ok(PunchedSocket { socket, remote });
                     }
                     Ok(Ok(_)) => continue,
-                    _ => break,
+                    Ok(Err(error)) if retryable_recv_error(error.kind()) => {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => break,
                 }
             }
         }
@@ -417,43 +545,47 @@ async fn punch_from_array(
         listeners.push(async move {
             let mut buffer = [0u8; 256];
             loop {
-                if let Ok((length, from)) = socket.recv_from(&mut buffer).await
-                    && from.ip() == expected_ip
-                    && parse_punch_packet(&buffer[..length]) == Some(transaction)
-                {
-                    return (index, from);
+                match socket.recv_from(&mut buffer).await {
+                    Ok((length, from))
+                        if from.ip() == expected_ip
+                            && parse_punch_packet(&buffer[..length]) == Some(transaction) =>
+                    {
+                        return Ok((index, from));
+                    }
+                    Ok(_) => {}
+                    Err(error) if retryable_recv_error(error.kind()) => {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         });
     }
 
-    for target in &targets {
-        if budget < array.sockets().len() {
-            break;
-        }
-        array.send_all(&packet, *target).await;
-        budget -= array.sockets().len();
-    }
+    send_array_round(&array, &packet, &targets, &mut budget, &mut cursor).await?;
 
-    let found = loop {
+    let found: Option<(usize, SocketAddr)> = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break None;
         }
         tokio::select! {
             result = listeners.next() => {
-                if let Some(result) = result {
-                    break Some(result);
+                match result {
+                    Some(Ok(value)) => break Some(value),
+                    Some(Err(error)) => return Err(error.into()),
+                    None => break None,
                 }
             }
-            _ = sleep(PUNCH_SEND_INTERVAL) => {
-                for target in &targets {
-                    if budget < array.sockets().len() {
-                        break;
-                    }
-                    array.send_all(&packet, *target).await;
-                    budget -= array.sockets().len();
-                }
+            sent = pulse_send(
+                pulse_interval,
+                &array,
+                &packet,
+                &targets,
+                &mut budget,
+                &mut cursor,
+            ) => {
+                sent?;
             }
         }
     };
@@ -475,6 +607,48 @@ async fn punch_from_array(
         .nth(index)
         .ok_or(Error::Invalid("the winning socket disappeared"))?;
     Ok(PunchedSocket { socket, remote })
+}
+
+async fn send_array_round(
+    array: &SocketArray,
+    packet: &[u8],
+    targets: &[SocketAddr],
+    budget: &mut usize,
+    cursor: &mut usize,
+) -> Result<()> {
+    let sockets = array.sockets();
+    if sockets.is_empty() || targets.is_empty() {
+        return Ok(());
+    }
+    let total = targets.len() * sockets.len();
+    let mut attempts = 0usize;
+    while *budget > 0 && attempts < total {
+        let index = *cursor % total;
+        *cursor = (index + 1) % total;
+        let target = targets[index / sockets.len()];
+        let socket = &sockets[index % sockets.len()];
+        attempts += 1;
+        match socket.send_to(packet, target).await {
+            Ok(_) => *budget -= 1,
+            Err(error) if retryable_recv_error(error.kind()) => {
+                tracing::debug!(%target, %error, "punch send failed");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn pulse_send(
+    interval: Duration,
+    array: &SocketArray,
+    packet: &[u8],
+    targets: &[SocketAddr],
+    budget: &mut usize,
+    cursor: &mut usize,
+) -> Result<()> {
+    sleep(interval).await;
+    send_array_round(array, packet, targets, budget, cursor).await
 }
 
 async fn confirm(socket: &UdpSocket, packet: &[u8; 64], remote: SocketAddr) {
@@ -681,6 +855,62 @@ mod tests {
         let (server, client) = tokio::join!(server_task, client_task);
         assert_eq!(server.unwrap().remote, client_addr);
         assert_eq!(client.unwrap().remote, server_addr);
+    }
+
+    #[tokio::test]
+    async fn birthday_probe_hits_a_known_port() {
+        let (prober, _prober_addr) = bound().await;
+        let (target, target_addr) = bound().await;
+        let transaction = 29;
+        let target_task = async {
+            let mut buffer = [0u8; 256];
+            let (length, from) = target.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(parse_punch_packet(&buffer[..length]), Some(transaction));
+            target
+                .send_to(&make_punch_packet(transaction), from)
+                .await
+                .unwrap();
+            target
+        };
+        let probe_task = probe_single_socket(
+            prober,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            transaction,
+            Duration::from_secs(4),
+            1,
+            PROBE_INTERVAL,
+            || target_addr.port(),
+            |from| from,
+        );
+        let (result, _target) = tokio::join!(probe_task, target_task);
+        assert_eq!(result.unwrap().remote, target_addr);
+    }
+
+    #[tokio::test]
+    async fn zero_budget_probe_still_listens() {
+        let (prober, prober_addr) = bound().await;
+        let (target, target_addr) = bound().await;
+        let transaction = 31;
+        let target_task = async {
+            sleep(Duration::from_millis(20)).await;
+            target
+                .send_to(&make_punch_packet(transaction), prober_addr)
+                .await
+                .unwrap();
+            target
+        };
+        let probe_task = probe_single_socket(
+            prober,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            transaction,
+            Duration::from_secs(2),
+            0,
+            PROBE_INTERVAL,
+            || 0,
+            |from| from,
+        );
+        let (result, _target) = tokio::join!(probe_task, target_task);
+        assert_eq!(result.unwrap().remote, target_addr);
     }
 
     #[tokio::test]

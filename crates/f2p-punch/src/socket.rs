@@ -13,14 +13,17 @@ use crate::{
 pub const PUNCH_MAGIC: [u8; 4] = [0xF2, 0x50, 0x48, 0x50];
 pub const PUNCH_PACKET_SIZE: usize = 64;
 
-pub const SYM_TO_CONE_SOCKETS: usize = 84;
+/// Hard-symmetric socket array size. With 256 mapped sockets and 2048
+/// distinct random probes from the cone side, a 65535-port space has about
+/// `1 - exp(-256 * 2048 / 65535) = 99.97%` collision probability; 4096 probes
+/// reach 99.99999%.
+pub const SYM_TO_CONE_SOCKETS: usize = 256;
 pub const BOTH_EASY_SOCKETS: usize = 25;
 pub const EASY_PORT_OFFSET: i32 = 20;
 
 pub const PUNCH_SEND_INTERVAL: Duration = Duration::from_millis(100);
+pub const PUNCH_PULSE_INTERVAL: Duration = Duration::from_secs(1);
 pub const PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
-pub const PUNCH_ROUND: Duration = Duration::from_secs(5);
-pub const PUNCH_MAX_ROUNDS: u32 = 5;
 pub const CONFIRM_DURATION: Duration = Duration::from_secs(1);
 pub const CONFIRM_INTERVAL: Duration = Duration::from_millis(50);
 pub const STUN_TIMEOUT: Duration = Duration::from_secs(3);
