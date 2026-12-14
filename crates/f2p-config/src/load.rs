@@ -164,6 +164,13 @@ impl Config {
         self.common.zstd_level = level;
         self.common.zstd_min_size_b = min_b;
         self.common.zstd_chunk_size_kb = chunk_kb;
+
+        for service in &mut self.server.services {
+            dedup_preserving_order(&mut service.protocol);
+        }
+        for service in &mut self.client.services {
+            dedup_preserving_order(&mut service.protocol);
+        }
     }
 
     /// Checks the role-specific service table. Identity is handled by
@@ -296,6 +303,12 @@ impl Config {
     /// Resolve passwords only at startup. Loading and saving for identity or
     /// password maintenance must not require access to external secrets.
     pub fn prepare(&mut self) -> Result<Keypair> {
+        for service in &mut self.server.services {
+            dedup_preserving_order(&mut service.protocol);
+        }
+        for service in &mut self.client.services {
+            dedup_preserving_order(&mut service.protocol);
+        }
         self.validate()?;
         self.ensure_identity()?;
         if self.is_server {
@@ -445,6 +458,11 @@ struct ConfigFile<'a> {
     common: &'a CommonConfig,
 }
 
+fn dedup_preserving_order(values: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    values.retain(|value| seen.insert(value.clone()));
+}
+
 fn validate_protocols(protocols: &[String], service_name: &str) -> Result<()> {
     if protocols.is_empty() {
         return Err(Error::Invalid(format!(
@@ -536,6 +554,23 @@ services = [
   { name = "ssh", target = "127.0.0.1:22", protocol = ["tcp"], enabled = false },
 ]
 "#;
+
+    #[test]
+    fn duplicate_service_protocols_are_deduplicated() {
+        let text = SERVER_TOML.replace("[\"tcp\"]", "[\"tcp\", \"tcp\", \"udp\"]");
+        let config = Config::from_toml(&text).unwrap();
+        assert_eq!(config.server.services[0].protocol, ["tcp", "udp"]);
+
+        let mut programmatic = Config {
+            is_server: true,
+            server: ServerConfig::with_examples(),
+            common: CommonConfig::for_generation(),
+            ..Config::default()
+        };
+        programmatic.server.services[0].protocol = vec!["udp".into(), "udp".into(), "tcp".into()];
+        programmatic.prepare().unwrap();
+        assert_eq!(programmatic.server.services[0].protocol, ["udp", "tcp"]);
+    }
 
     #[test]
     fn server_compression_defaults_on_and_can_be_disabled() {
