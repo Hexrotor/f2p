@@ -99,7 +99,7 @@ def package(target, version):
     windows = target == "x86_64-pc-windows-msvc"
     binary = Path("target", target, "release", "f2p.exe" if windows else "f2p")
     actual = subprocess.check_output([str(binary), "-V"], text=True).strip()
-    if not actual.startswith("f2p ") or version not in {"dev", "v" + actual[4:]}:
+    if not actual.startswith("f2p ") or version != "v" + actual[4:]:
         raise ValueError(f"Unexpected binary version: {actual!r} for {version!r}")
     base = f"f2p_{version}_{TARGETS[target]}"
     output = Path("dist", base + (".zip" if windows else ".tar.gz"))
@@ -135,6 +135,6 @@ def package(target, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("version", help="dev or a version tag matching f2p -V")
+    parser.add_argument("version", help="version tag matching f2p -V (e.g. v0.3.0)")
     args = parser.parse_args()
     package(args.target, args.version)
