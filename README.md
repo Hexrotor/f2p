@@ -7,36 +7,115 @@
 [![Downloads](https://img.shields.io/github/downloads/Hexrotor/f2p/total)](https://github.com/Hexrotor/f2p/releases)
 [![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-F2P lets you access remote TCP and UDP services over a direct peer-to-peer connection.
-It uses libp2p to find peers and connects them over IPv6 or through UDP hole punching.
-You don't need to run a public server.
+F2P is a remote port forwarding tool built on [libp2p](https://libp2p.io/). It
+supports TCP and UDP, uses the public [IPFS](https://ipfs.tech/)
+[Kademlia DHT](https://libp2p.io/docs/dht/) for decentralized peer discovery,
+and establishes a p2p direct connection over IPv6 or through UDP
+[NAT hole punching](https://libp2p.io/docs/hole-punching/), so remote direct
+port forwarding works even without a public IPv4 address.
 
 ## Installation
 
 [Download F2P](https://github.com/Hexrotor/f2p/releases/latest) or [build from source](CONTRIBUTING.md#building-from-source).
-**Both hosts run the same `f2p` program.** Choose the mode during setup.
+Both hosts run the same `f2p` program and choose the role during setup.
 
-> F2P was rewritten in Rust in v0.3. If you're upgrading from v0.2.x or earlier, update both hosts and generate fresh configurations.
+> F2P v0.3 does not interoperate with v0.2.x or earlier; update both hosts to
+> v0.3.x together. Existing configuration files remain readable and can be
+> reused; unsupported listen entries are skipped with a warning at startup.
+
+## Working
+
+F2P uses a client/server (C/S) model. The server must be in the same network
+environment as the backend services it forwards; the client connects to the
+server over p2p, making those services available to the client machine through
+forwarding. The client looks up the server's address in the DHT by the server's
+Peer ID, or can be configured with addresses directly. The server can set a
+master connection password; only authenticated clients can establish forwarding
+sessions (individual services can also set their own service password).
+
+### p2p connection principles
+
+- **Peer discovery:** F2P joins the public IPFS Kademlia DHT, which uses libp2p
+  for networking. The client resolves the server's Peer ID to its addresses in
+  the DHT, or uses `client.server_addrs` when configured.
+- **Connection establishment:** libp2p connects directly over IPv4 or IPv6 using
+  TCP or QUIC when an address is reachable. Otherwise, it uses a
+  [circuit relay](https://libp2p.io/docs/circuit-relay/) to coordinate NAT hole
+  punching ([DCUtR](https://libp2p.io/docs/dcutr/)): the server uses
+  [AutoRelay](https://libp2p.io/docs/hole-punching/#phase-i-preparation) to
+  reserve relay circuits through relay peers in the network. A client often
+  first connects through a relay circuit, then libp2p tries to upgrade it to a
+  direct connection. Use
+  [NatTypeTester](https://github.com/HMBSbige/NatTypeTester) to check your NAT
+  type.
+- **Custom UDP hole punching:** If DCUtR does not establish a direct connection,
+  F2P falls back to its own IPv4 UDP hole punching. It uses
+  [STUN](https://www.rfc-editor.org/rfc/rfc5389) to classify the NATs on both
+  sides and picks a strategy:
+  - **Cone-to-Cone:** both sides send to each other's known public endpoint.
+  - **Symmetric-to-Cone:** the symmetric side uses a socket array. When it
+    advertises its port window (easy-symmetric NAT), the cone side targets
+    that window. When no window is known (hard-symmetric NAT), the sides use
+    a birthday-attack port-probing strategy: the symmetric side sprays probes
+    from its socket array while the cone side sends probes until a mapping
+    matches.
+  - **Easy Symmetric-to-Easy Symmetric:** both sides use socket arrays and
+    exchange their STUN-observed port windows, then target each other's window
+    without predicting a single port.
+
+  The peers exchange compact fixed-length binary signaling messages. After
+  punching succeeds, a direct QUIC connection is established over the UDP
+  socket for the session's control and forwarded data. Custom STUN servers can
+  be specified with `stun_servers` under `[common]`.
+- **Current limitation:** Forwarding requires a direct connection. If the server
+  has no reachable IPv4 or IPv6 address and hole punching fails, the connection
+  cannot be established. Relays coordinate connections only and never carry
+  forwarded data.
 
 ## Usage
 
-Run `f2p` on each host. If the current directory has no `config.toml`, the setup wizard asks
-`Are you setting up a server? (y/n)`, writes the configuration and exits.
+At startup, F2P checks the configuration file: it uses `config.toml` in the current directory by default, or the path passed as the argument (for example, `f2p server.toml`). If the file does not exist, the interactive setup wizard starts, writes a configuration with all example services disabled, and exits. **Modify the program-generated configuration file directly; do not copy the examples from this page.**
 
-1. **On the host that can reach the service**, answer `y` and choose whether to require a connection password. In `config.toml`, set the service's `target` and `enabled = true`. Run `f2p` again and copy its `Peer ID`.
-2. **On the host where you want to use the service**, answer `n` and enter that Peer ID. Enable the service with the same `name`, set `local` and run `f2p` again. Enter the password if prompted.
+For first-time setup, run `f2p` on the server host first. Answer `y` to `Are you setting up a server? (y/n)`; the server wizard prints the full `Server Peer ID` when it finishes. Then run `f2p` on each client host, answer `n`, and enter the full Peer ID printed on the server host when prompted. After enabling the matching services on both ends, run `f2p` again to start.
 
-Once connected, use the service at its `local` address. For example, the SSH mapping below lets you run `ssh -p 2222 user@127.0.0.1`.
+### Command line
 
-Use `f2p -c <path>` to select another configuration file. The `is_server` field determines the mode.
+> f2p -h
+
+```
+Forward TCP and UDP services over a peer-to-peer connection
+
+Usage: f2p [OPTIONS] [CONFIG_FILE]
+
+Arguments:
+  [CONFIG_FILE]  Configuration file (alternative to --config)
+
+Options:
+  -c, --config <FILE>  Configuration file [default: config.toml]
+      --change-pwd     Change the server password and exit
+  -r, --regenerate-id  Regenerate the server identity key pair and exit
+  -g, --generate       Generate a configuration interactively, overwriting an existing file after confirmation
+  -h, --help           Print help
+  -V, --version        Print version
+
+Examples:
+  f2p              # Run with config.toml
+  f2p server.toml  # Run with server.toml
+```
+
+`f2p --change-pwd` and `f2p -r` apply to server configurations only: they update the configuration file, save it, and exit without starting F2P. `f2p -r` generates a new server Peer ID; update every client's `client.server_id` afterwards. See [Configuration](docs/configuration.md) for all settings and behaviors.
 
 ### Forward multiple services
 
-Each `[[server.services]]` entry defines a service. The client selects it by `name` in `[[client.services]]`.
-Here `ssh` forwards TCP only, while `bedrock` forwards both TCP and UDP on the same port and has its own password.
+Generate one TOML file per host with `f2p -g` and edit the generated files; do
+not copy the examples from this page. Each `[[server.services]]` entry defines
+a service, which the client selects by `name` in `[[client.services]]`. In the
+example, `ssh` forwards TCP only, while `bedrock` forwards both TCP and UDP on
+the same port and has its own service password.
 
-Edit the file generated on **each host**. Keep its `[identity]` values, shown blank below.
-Replace `<bedrock-password>` on both hosts or omit both `password` lines for that service.
+Keep each host's own `[identity]` values instead of the placeholders shown
+below. Replace `<bedrock-password>` on both hosts, or remove both
+`password` lines for that service.
 
 #### Server mode: `config.toml`
 
@@ -44,37 +123,37 @@ Replace `<bedrock-password>` on both hosts or omit both `password` lines for tha
 is_server = true
 
 [identity]
-private_key = ""
-peer_id = ""
+private_key = "..."
+peer_id = "..."
 
 [server]
-password_hash = ""  # Empty means no connection password. Keep any hash the wizard generated.
+password_hash = ""  # Empty means no master connection password. Keep any hash the wizard generated.
 compress = true     # Enable zstd by default for all services
 
 [[server.services]]
-name = "ssh"
-target = "127.0.0.1:22"  # Backend address as seen by the server
+name = "ssh"             # Service name; the client must use the same name
+target = "127.0.0.1:22"  # Backend address reachable from the server
 protocol = ["tcp"]
+compress = false  # Encrypted SSH traffic; disable compression
 enabled = true
 
 [[server.services]]
 name = "bedrock"
-target = "127.0.0.1:19132"
-protocol = ["tcp", "udp"]
-password = "<bedrock-password>"
-compress = false  # Only bedrock overrides server.compress; ssh inherits it
+target = "192.168.1.100:19132"  # Backend address on the LAN, reachable from the server
+password = "<bedrock-password>"  # Optional per-service password
+protocol = ["tcp", "udp"]        # Multiple protocols on one service
 enabled = true
 
 [common]
-protocol = "f2p-forward/0.2.0"  # Match both ends, not the application version
-listen = [                     # Peer addresses; port 0 lets the OS choose
+protocol = "f2p-forward/0.2.0"  # libp2p protocol identifier; must match on both ends
+listen = [                     # libp2p listen addresses between peers; port 0 is chosen by the OS
   "/ip4/0.0.0.0/tcp/0",
   "/ip6/::/tcp/0",
   "/ip4/0.0.0.0/udp/0/quic-v1",
   "/ip6/::/udp/0/quic-v1",
 ]
-log_level = "info"
-# [] uses the built-in list. Custom lists need at least two servers.
+log_level = "info"  # Use debug temporarily when troubleshooting
+# [] uses the built-in list; custom lists need at least two STUN servers.
 stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false  # Exclude private and CGNAT addresses by default
 zstd_level = 15
@@ -88,24 +167,24 @@ zstd_chunk_size_kb = 32
 is_server = false
 
 [identity]
-private_key = ""
-peer_id = ""
+private_key = "..."
+peer_id = "..."
 
 [client]
-server_id = "<server-peer-id>"  # The server's Peer ID, not the client's own peer_id
-server_addrs = []               # Look up the server in the DHT or supply known multiaddrs
+server_id = "<server-peer-id>"  # The server's full Peer ID, not this client's identity.peer_id
+server_addrs = []               # Look up the server in the DHT, or supply known multiaddrs
 
 [[client.services]]
-name = "ssh"
+name = "ssh"             # Must match the server's service name
 local = "127.0.0.1:2222"  # Listen address on the client
 protocol = ["tcp"]
 enabled = true
 
 [[client.services]]
 name = "bedrock"
-local = "127.0.0.1:19132"
+local = "0.0.0.0:19132"  # Listen on all interfaces; exposes the service to the LAN
+password = "<bedrock-password>"  # Same as the server's service password
 protocol = ["tcp", "udp"]
-password = "<bedrock-password>"
 enabled = true
 
 [common]
@@ -117,7 +196,7 @@ listen = [
   "/ip6/::/udp/0/quic-v1",
 ]
 log_level = "info"
-# [] uses the built-in list. Custom lists need at least two servers.
+# [] uses the built-in list; custom lists need at least two STUN servers.
 stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false
 zstd_level = 15
@@ -125,22 +204,25 @@ zstd_min_size_b = 256
 zstd_chunk_size_kb = 32
 ```
 
-To set or change the connection password, append `--change-pwd` to the
-server's start command, then restart F2P. The server stores only the hash.
-By default, the client prompts when a password is required.
-For unattended use, set `password`, `password_env` or `password_file` in `[client]`.
-Each service can independently use the same [password options](docs/configuration.md#passwords).
-Only `password` stores the value in plain text in TOML.
+To set, change, or remove the master connection password, run
+`f2p --change-pwd -c server.toml` with the server configuration. The command
+saves the configuration and exits; restart F2P afterwards. The server stores
+only the master connection password hash in `server.password_hash`. By default,
+the client prompts for the master connection password when required. For
+unattended use, set `password`, `password_env`, or `password_file` in
+`[client]`. Each service can independently use its own
+[service password](docs/configuration.md#passwords); a service password
+configured with `password` is stored in plain text in TOML.
 
-In this example, client port `2222` maps to server port `22`, while port
-`19132` carries both TCP and UDP.
+In this example, client `local` port `2222` forwards to server `target` port
+`22`, while port `19132` forwards both TCP and UDP.
 
 ## zstd compression
 
 On a bandwidth-limited connection, compression can trade CPU time for fewer
 bytes on the wire. The server sets the default with `server.compress` and can
-override it per service. The client follows that choice. Above, `ssh` inherits
-the default and `bedrock` disables compression.
+override it per service. The client follows that choice. Above, `ssh` disables compression and `bedrock` inherits the global setting
+that enables it.
 
 F2P processes data in chunks. By default, it skips chunks smaller than 256 bytes.
 For larger chunks, it uses the compressed form only if the result, including
@@ -158,11 +240,11 @@ Each end can tune its outgoing compression in `[common]`:
 
 ## Documentation
 
-- [Configuration](docs/configuration.md) · [How connections work](docs/how-it-works.md) · [Troubleshooting](docs/troubleshooting.md)
+- [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) · [Reporting security issues](SECURITY.md)
 
 ## License and acknowledgments
 
-[MIT](LICENSE). The networking crate is dual-licensed under MIT or Apache-2.0.
-See [third-party notices](third_party/NOTICE.md). F2P's NAT traversal design
-draws on [EasyTier](https://github.com/EasyTier/EasyTier).
+[MIT](LICENSE). See [third-party notices](third_party/NOTICE.md) for bundled
+components and their licenses. F2P's NAT traversal design draws on
+[EasyTier](https://github.com/EasyTier/EasyTier).

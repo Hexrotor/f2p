@@ -20,8 +20,8 @@ containing them. Review the warnings before using a command that saves changes.
 | `f2p` | Use `config.toml` in the working directory. A missing file starts the wizard. |
 | `f2p client.toml` | Same as `f2p -c client.toml`. |
 | `f2p -g -c server.toml` | Generate a new file and identity. Prompts before overwriting. |
-| `f2p --change-pwd -c server.toml` | Set or change the server password. Answering `n` removes it. |
-| `f2p -r -c server.toml` | Replace the identity. Update every client's `server_id` afterwards. |
+| `f2p --change-pwd -c server.toml` | Set or change the server password, save, and exit. Answering `n` removes it. |
+| `f2p -r -c server.toml` | Replace the server identity, save, and exit. Update every client's `server_id` afterwards. |
 | `f2p -h` / `f2p -V` | Print help or the version. |
 
 ## Roles and identity
@@ -41,6 +41,11 @@ server_addrs = ["/ip4/192.168.1.10/tcp/4001"]
 
 This replaces the address lookup for this server. It does not disable DHT
 bootstrap or select a private network. Use the actual listening port, not `0`.
+
+F2P always uses the public IPFS DHT (`/ipfs`) with its built-in bootstrap
+peers and its low-traffic maintenance profile. Public DHT discovery is a core
+part of the project; private DHT namespaces and custom bootstrap lists are not
+supported.
 
 ## Services
 

@@ -10,7 +10,7 @@
 
 客户端会在首次成功建立会话后才打开本地端口。先核对服务端当前的 Peer ID 和服务校验提示。两端的服务名应一致，且都设置了 `enabled = true`。显式配置的连接密码被拒绝时，客户端会直接退出，请核对 `[client]` 中的密码来源后重启。服务密码则要在对应的 `[[client.services]]` 条目中设置，详见[密码](configuration.zh-CN.md#密码)。
 
-检查日志是否有 `local TCP listener started` 或 `local UDP listener started`。双协议服务应当两条都有。若已启用的端口全部绑定失败，客户端会报错退出；若只有部分失败，已启动的监听仍可用。释放被占用的端口或修改客户端的 `local` 后，重启客户端即可，不必修改服务端的 `target`。
+检查日志是否有 `local TCP listener started` 或 `local UDP listener started`。双协议服务应当两条都有。只要有一个已启用的监听绑定失败，客户端就会报错退出并中止已启动的监听，不会只带着部分服务打印 Ready。释放被占用的端口或修改客户端的 `local` 后，重启客户端即可，不必修改服务端的 `target`。
 
 ## 端口已经打开，应用还是连不上
 

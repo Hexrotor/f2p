@@ -19,10 +19,10 @@ value supplied in `[client]` and restart. A service password belongs in the
 matching `[[client.services]]` entry. See [Passwords](configuration.md#passwords).
 
 Look for `local TCP listener started` or `local UDP listener started`. For a
-dual-protocol service, expect both. If all enabled listeners fail to bind, the
-client exits. If only some fail, the others keep running. Free the occupied
-port or change the client's `local` address, then restart the client. The
-server's `target` can stay the same.
+dual-protocol service, expect both. If any enabled listener fails to bind, the
+client exits and aborts the listeners it started, so the Ready summary never
+reports a partial service set. Free the occupied port or change the client's
+`local` address, then restart the client. The server's `target` can stay the same.
 
 ## The port is open, but the application cannot connect
 

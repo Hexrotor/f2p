@@ -1,6 +1,6 @@
-use f2p_config::{CommonConfig, Config};
+use f2p_config::{CommonConfig, Config, GeneratedIdentity};
 
-fn examples(readme: &str) -> Vec<Config> {
+fn examples(readme: &str, private_key: &str, peer_id: &str) -> Vec<Config> {
     readme
         .split("```toml")
         .skip(1)
@@ -11,7 +11,15 @@ fn examples(readme: &str) -> Vec<Config> {
             for key in ["zstd_level", "zstd_min_size_b", "zstd_chunk_size_kb"] {
                 assert!(raw["common"].get(key).is_some(), "missing common.{key}");
             }
-            let config = Config::from_toml(text).unwrap();
+            assert_eq!(raw["identity"]["private_key"].as_str(), Some("..."));
+            assert_eq!(raw["identity"]["peer_id"].as_str(), Some("..."));
+            let text = text
+                .replace(
+                    "private_key = \"...\"",
+                    &format!("private_key = \"{private_key}\""),
+                )
+                .replace("peer_id = \"...\"", &format!("peer_id = \"{peer_id}\""));
+            let config = Config::from_toml(&text).unwrap();
             assert!(config.unknown_keys.is_empty());
             let mut expected = CommonConfig::for_generation();
             expected.stun_servers = vec![
@@ -26,8 +34,20 @@ fn examples(readme: &str) -> Vec<Config> {
 
 #[test]
 fn readmes_describe_the_same_working_pair() {
-    let mut configs = examples(include_str!("../../../README.md"));
-    assert_eq!(configs, examples(include_str!("../../../README_zh-cn.md")));
+    let identity = GeneratedIdentity::generate().unwrap();
+    let mut configs = examples(
+        include_str!("../../../README.md"),
+        &identity.private_key,
+        &identity.peer_id,
+    );
+    assert_eq!(
+        configs,
+        examples(
+            include_str!("../../../README_zh-cn.md"),
+            &identity.private_key,
+            &identity.peer_id
+        )
+    );
     let [server, client] = configs.as_mut_slice() else {
         panic!("expected one server and one client configuration");
     };
@@ -49,5 +69,8 @@ fn readmes_describe_the_same_working_pair() {
     let game = services.iter().find(|s| s.name == "bedrock").unwrap();
     assert_eq!(game.protocol, ["tcp", "udp"]);
     assert!(!game.password.is_empty());
-    assert_eq!(game.compress, Some(false));
+    assert!(server.server.compress);
+    assert_eq!(game.compress, None);
+    let ssh = services.iter().find(|s| s.name == "ssh").unwrap();
+    assert_eq!(ssh.compress, Some(false));
 }
