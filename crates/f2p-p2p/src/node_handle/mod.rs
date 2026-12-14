@@ -252,7 +252,9 @@ impl Node {
     /// only after the `peer_found` FIND_NODE probe succeeds, and so is this.
     /// The peer shows up in [`Node::routing_table_peers`] once that probe
     /// answers. Every peer added here is also a bootstrap seed that is
-    /// redialled whenever the table is empty.
+    /// redialled whenever the table is empty, and is excluded from automatic
+    /// AutoRelay candidate intake unless [`Node::add_relay_seed`] is called
+    /// for it explicitly.
     pub async fn add_address(&self, info: &PeerInfo) -> Result<()> {
         self.send(|reply| Command::AddAddress {
             info: info.clone(),
@@ -273,6 +275,31 @@ impl Node {
         self.send(|reply| Command::AddAddressWithTtl {
             info: info.clone(),
             ttl,
+            reply,
+        })
+        .await?
+    }
+
+    /// Record a peer as an explicit AutoRelay seed candidate in addition to
+    /// its peerstore addresses. Use this for operator-configured relay peers,
+    /// not for DHT bootstrap addresses. Requires AutoRelay to be enabled and
+    /// at least one direct address; rejections are reported as
+    /// [`RelaySeedError`](crate::RelaySeedError).
+    pub async fn add_relay_seed(&self, info: &PeerInfo) -> Result<()> {
+        self.send(|reply| Command::AddRelaySeed {
+            info: info.clone(),
+            ttl: None,
+            reply,
+        })
+        .await?
+    }
+
+    /// The same as [`Node::add_relay_seed`], with an expiry on the seed and
+    /// its addresses.
+    pub async fn add_relay_seed_with_ttl(&self, info: &PeerInfo, ttl: Duration) -> Result<()> {
+        self.send(|reply| Command::AddRelaySeed {
+            info: info.clone(),
+            ttl: Some(ttl),
             reply,
         })
         .await?

@@ -9,7 +9,7 @@ use crate::{
         bootstrap::{self, routing_table_peer_ids},
         refresh,
     },
-    error::Error,
+    error::{Error, RelaySeedError},
     node::{ConnRecord, PendingDial, PendingQuery, State},
 };
 
@@ -211,7 +211,7 @@ pub(crate) fn handle_command(
             let res = swarm
                 .listen_on(addr)
                 .map(|_| ())
-                .map_err(|e| Error::Transport(e.to_string()));
+                .map_err(|e| Error::Transport(crate::redact_peer_addrs(&e.to_string())));
             let _ = reply.send(res);
         }
         Command::ConnectedPeers { reply } => {
@@ -401,8 +401,8 @@ pub(crate) fn handle_command(
             //
             // Only the peerstore is written; the table is fed exclusively by
             // `peer_found`, which requires a passing lookup check. Seeding the
-            // table here — what this did before — bypasses that check for
-            // exactly the peers the caller knows least about.
+            // table here bypasses that check for exactly the peers the caller
+            // knows least about.
             let peer_id = info.peer_id;
             let addrs = info.addrs;
             for a in addrs {
@@ -410,9 +410,10 @@ pub(crate) fn handle_command(
             }
             if peer_id != *swarm.local_peer_id() {
                 state.seeds.insert(peer_id);
-                let addrs = state.live_peer_addrs(&peer_id);
-                if let Some(ar) = state.autorelay.as_mut() {
-                    ar.add_seed(peer_id, addrs);
+                if let Some(ar) = state.autorelay.as_mut()
+                    && !ar.is_seed(peer_id)
+                {
+                    ar.exclude_peer(peer_id, None);
                 }
             }
             let _ = reply.send(Ok(()));
@@ -424,12 +425,57 @@ pub(crate) fn handle_command(
             }
             if peer_id != *swarm.local_peer_id() {
                 state.seeds.insert(peer_id);
-                let addrs = state.live_peer_addrs(&peer_id);
-                if let Some(ar) = state.autorelay.as_mut() {
-                    ar.add_seed_with_ttl(peer_id, addrs, ttl);
+                if let Some(ar) = state.autorelay.as_mut()
+                    && !ar.is_seed(peer_id)
+                {
+                    ar.exclude_peer(peer_id, Some(ttl));
                 }
             }
             let _ = reply.send(Ok(()));
+        }
+        Command::AddRelaySeed { info, ttl, reply } => {
+            let peer_id = info.peer_id;
+            let direct = crate::autorelay::usable_seed_addrs(&info.addrs);
+            let error = if peer_id == *swarm.local_peer_id() {
+                Some(RelaySeedError::LocalPeer)
+            } else if state.autorelay.is_none() {
+                Some(RelaySeedError::NotEnabled)
+            } else if !state
+                .autorelay
+                .as_ref()
+                .is_some_and(|ar| ar.can_add_seed(peer_id))
+            {
+                Some(RelaySeedError::TableFull)
+            } else if direct.is_empty() {
+                Some(RelaySeedError::NoUsableAddresses)
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                let _ = reply.send(Err(error.into()));
+                return true;
+            }
+            for a in info.addrs {
+                match ttl {
+                    Some(ttl) => {
+                        crate::node::record_peer_addr_with_ttl(swarm, state, peer_id, &a, Some(ttl))
+                    }
+                    None => crate::node::record_peer_addr(swarm, state, peer_id, &a),
+                }
+            }
+            let accepted = match state.autorelay.as_mut() {
+                Some(ar) => match ttl {
+                    Some(ttl) => ar.add_seed_with_ttl(peer_id, direct, ttl),
+                    None => ar.add_seed(peer_id, direct),
+                },
+                None => false,
+            };
+            if accepted {
+                let _ = reply.send(Ok(()));
+            } else {
+                let _ = reply.send(Err(RelaySeedError::NoUsableAddresses.into()));
+            }
+            return true;
         }
         Command::Dial {
             peer,
@@ -462,7 +508,7 @@ pub(crate) fn handle_command(
             if !skipped.is_empty() {
                 addrs.retain(|a| !state.dial_backoff.backoff(peer, a));
                 tracing::debug!(
-                    peer = %peer,
+                    peer = %crate::short_peer_id(&peer),
                     skipped = skipped.len(),
                     remaining = addrs.len(),
                     "dialing past addresses on backoff"
@@ -496,7 +542,9 @@ pub(crate) fn handle_command(
                     state.peer_dial_waiters.entry(peer).or_default().push(reply);
                 }
                 Err(e) => {
-                    let _ = reply.send(Err(Error::Transport(e.to_string())));
+                    let _ = reply.send(Err(Error::Transport(crate::redact_peer_addrs(
+                        &e.to_string(),
+                    ))));
                 }
             }
         }

@@ -123,7 +123,7 @@ pub async fn follow_up(
             Ok(()) => {
                 ok += 1;
                 tracing::debug!(
-                    peer = %peer,
+                    peer = %crate::short_peer_id(&peer),
                     elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
                     "follow-up dial ok"
                 );
@@ -131,7 +131,7 @@ pub async fn follow_up(
             Err(e) => {
                 fail += 1;
                 tracing::debug!(
-                    peer = %peer,
+                    peer = %crate::short_peer_id(&peer),
                     err = %e,
                     elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
                     "follow-up dial failed"

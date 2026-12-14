@@ -366,7 +366,8 @@ pub(crate) async fn handle_dial_back(node: crate::Node, s: crate::InboundStream)
         let Some(sender) = sender else {
             return Err(format!(
                 "dialback received with invalid nonce: local {}, remote {}, nonce {nonce}",
-                s.local_addr, s.peer
+                s.local_addr,
+                crate::short_peer_id(&s.peer)
             ));
         };
         // The send must not block: a full channel means a duplicate
@@ -387,7 +388,7 @@ pub(crate) async fn handle_dial_back(node: crate::Node, s: crate::InboundStream)
     if let Err(err) = result {
         // Failures are logged at debug level before the reset; the error text
         // carries which branch fired.
-        tracing::debug!(peer = %s.peer, %err, "handleDialBack failed");
+        tracing::debug!(peer = %crate::short_peer_id(&s.peer), %err, "handleDialBack failed");
     }
     // The reply never needs a clean half-close, so every exit — success
     // included — ends in a reset.

@@ -116,7 +116,7 @@ impl RateLimiter {
         *n -= 1;
         if *n <= 0 {
             if *n < 0 {
-                tracing::error!(remote_peer = %p, "BUG: negative in progress requests");
+                tracing::error!(remote_peer = %crate::short_peer_id(&p), "BUG: negative in progress requests");
             }
             self.in_progress.remove(&p);
         }

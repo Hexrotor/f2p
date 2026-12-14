@@ -21,6 +21,9 @@ pub enum Error {
     #[error("invalid multiaddr: {0}")]
     InvalidMultiaddr(String),
 
+    #[error(transparent)]
+    InvalidRelaySeed(#[from] RelaySeedError),
+
     #[error("transport error: {0}")]
     Transport(String),
 
@@ -66,3 +69,19 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why an explicit AutoRelay seed could not be registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RelaySeedError {
+    #[error("AutoRelay is not enabled")]
+    NotEnabled,
+
+    #[error("the local peer cannot be a relay seed")]
+    LocalPeer,
+
+    #[error("no usable direct addresses were supplied")]
+    NoUsableAddresses,
+
+    #[error("the relay seed table is full")]
+    TableFull,
+}

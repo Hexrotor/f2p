@@ -29,8 +29,21 @@ use tokio::time::Instant;
 use crate::behaviour::Behaviour;
 
 /// Upper bound on operator-supplied relay seeds, so repeated
-/// `Node::add_address` calls cannot grow the map without bound.
+/// `Node::add_relay_seed` calls cannot grow the map without bound.
 const MAX_SEEDS: usize = 64;
+const MAX_EXCLUDED: usize = 1024;
+
+/// A configured relay seed needs a direct dial address; circuit addresses
+/// depend on a relay that is not yet selected. The trailing `/p2p/<peer>` is
+/// removed because the reservation listener appends its own.
+pub(crate) fn usable_seed_addrs(addrs: &[Multiaddr]) -> Vec<Multiaddr> {
+    addrs
+        .iter()
+        .filter(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
+        .map(crate::node::strip_p2p)
+        .filter(|a| !a.is_empty())
+        .collect()
+}
 
 /// Result of a relay reservation listener closing.
 pub(crate) enum ClosedListener {
@@ -134,6 +147,11 @@ pub(crate) struct AutoRelay {
     /// before a DHT lookup, matching the configured-peer-first discovery
     /// order.
     seeds: HashMap<PeerId, Seed>,
+    /// Peers explicitly excluded from automatic relay-candidate intake, such
+    /// as DHT bootstrap nodes added through `Node::add_address`. `None` means
+    /// permanent; `Some(expires_at)` mirrors a TTL address seed. An explicit
+    /// `add_seed` clears the exclusion.
+    excluded: HashMap<PeerId, Option<Instant>>,
     /// Whether a newly configured seed should bypass the search interval once.
     seed_dirty: bool,
     /// A candidate that failed to reserve is skipped until its entry expires.
@@ -184,6 +202,7 @@ impl AutoRelay {
             running: true,
             candidates: HashMap::new(),
             seeds: HashMap::new(),
+            excluded: HashMap::new(),
             seed_dirty: false,
             backoff: HashMap::new(),
             relays: HashMap::new(),
@@ -257,7 +276,11 @@ impl AutoRelay {
                 self.candidates.remove(&peer);
                 continue;
             };
-            let mut listen_addr = direct.clone();
+            let mut listen_addr = crate::node::strip_p2p(direct);
+            if listen_addr.is_empty() {
+                self.candidates.remove(&peer);
+                continue;
+            }
             listen_addr.push(Protocol::P2p(peer));
             listen_addr.push(Protocol::P2pCircuit);
 
@@ -290,7 +313,7 @@ impl AutoRelay {
     /// refills are gated on `min_interval` and on having fewer candidates than
     /// `min_candidates`.
     fn want_candidates(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
-        if self.relays.len() >= self.config.desired_relays {
+        if self.relays.len() + self.pending.len() >= self.config.desired_relays {
             return;
         }
         let due_by_interval = self
@@ -308,6 +331,9 @@ impl AutoRelay {
             return;
         }
         if self.candidates.len() >= self.config.min_candidates {
+            return;
+        }
+        if crate::dht::table_view::routing_table_size(swarm) == 0 {
             return;
         }
         // The lookup reaches the same peers and identify fills in the protocol
@@ -349,12 +375,7 @@ impl AutoRelay {
             {
                 continue;
             }
-            let addrs: Vec<Multiaddr> = seed
-                .addrs
-                .iter()
-                .filter(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
-                .cloned()
-                .collect();
+            let addrs = usable_seed_addrs(&seed.addrs);
             if addrs.is_empty() {
                 continue;
             }
@@ -394,6 +415,8 @@ impl AutoRelay {
     fn prune(&mut self, now: Instant) {
         self.seeds
             .retain(|_, seed| seed.expires_at.is_none_or(|expiry| now < expiry));
+        self.excluded
+            .retain(|_, expiry| expiry.is_none_or(|at| now < at));
         if now >= self.next_old_candidate_check {
             let age = self.config.max_candidate_age;
             self.candidates.retain(|_, c| c.is_live(now, age));
@@ -420,26 +443,77 @@ impl AutoRelay {
 
     /// Records an operator-configured peer as a permanent seed source for
     /// relay candidates. The address list is copied; calling this again
-    /// replaces the previous snapshot.
-    pub fn add_seed(&mut self, peer: PeerId, addrs: Vec<Multiaddr>) {
-        self.insert_seed(peer, addrs, None);
+    /// replaces the previous snapshot. Returns `false` when the seed table is
+    /// full or no addresses were supplied.
+    pub fn add_seed(&mut self, peer: PeerId, addrs: Vec<Multiaddr>) -> bool {
+        self.insert_seed(peer, addrs, None)
     }
 
     /// Records a seed whose address snapshot expires after `ttl`.
-    pub fn add_seed_with_ttl(&mut self, peer: PeerId, addrs: Vec<Multiaddr>, ttl: Duration) {
-        self.insert_seed(peer, addrs, Some(Instant::now() + ttl));
+    pub fn add_seed_with_ttl(
+        &mut self,
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        ttl: Duration,
+    ) -> bool {
+        self.insert_seed(peer, addrs, Some(Instant::now() + ttl))
     }
 
-    fn insert_seed(&mut self, peer: PeerId, addrs: Vec<Multiaddr>, expires_at: Option<Instant>) {
+    pub fn can_add_seed(&self, peer: PeerId) -> bool {
+        self.seeds.contains_key(&peer) || self.seeds.len() < MAX_SEEDS
+    }
+
+    pub fn is_seed(&self, peer: PeerId) -> bool {
+        self.seeds.contains_key(&peer)
+    }
+
+    fn insert_seed(
+        &mut self,
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        expires_at: Option<Instant>,
+    ) -> bool {
+        let addrs = usable_seed_addrs(&addrs);
         if addrs.is_empty() {
-            return;
+            return false;
         }
         if !self.seeds.contains_key(&peer) && self.seeds.len() >= MAX_SEEDS {
-            return;
+            return false;
         }
         self.seeds.insert(peer, Seed { addrs, expires_at });
         self.candidates.remove(&peer);
+        self.excluded.remove(&peer);
         self.seed_dirty = true;
+        true
+    }
+
+    /// Excludes a peer from automatic relay-candidate intake. Used for DHT
+    /// bootstrap peers, which are not relay candidates unless explicitly
+    /// seeded later. `ttl` mirrors a time-limited address seed.
+    pub fn exclude_peer(&mut self, peer: PeerId, ttl: Option<Duration>) {
+        self.candidates.remove(&peer);
+        self.seeds.remove(&peer);
+        if !self.excluded.contains_key(&peer) {
+            let now = Instant::now();
+            self.excluded
+                .retain(|_, expiry| expiry.is_none_or(|at| now < at));
+            if self.excluded.len() >= MAX_EXCLUDED {
+                return;
+            }
+        }
+        self.excluded
+            .insert(peer, ttl.map(|ttl| Instant::now() + ttl));
+    }
+
+    fn is_excluded(&mut self, peer: PeerId, now: Instant) -> bool {
+        let Some(expiry) = self.excluded.get(&peer).copied() else {
+            return false;
+        };
+        if expiry.is_none_or(|at| now < at) {
+            return true;
+        }
+        self.excluded.remove(&peer);
+        false
     }
 
     /// Drops a seed and any candidate that came from it.
@@ -464,6 +538,7 @@ impl AutoRelay {
         if !self.running
             || !speaks_v2
             || relayed
+            || self.is_excluded(peer, Instant::now())
             || self.relays.contains_key(&peer)
             || self.candidates.contains_key(&peer)
             || self.backoff.contains_key(&peer)

@@ -1,9 +1,9 @@
-//! Default public bootstrap peers.
+//! Default public DHT bootstrap peers.
 //!
-//! `Bootstrap` and any caller that wires `libp2p.EnableAutoRelayWithPeerSource`
-//! can feed these straight into the candidate channel: the five public IPFS
-//! nodes are fixed and known to support relay, and the DHT bootstrap already
-//! put them in the peerstore.
+//! These nodes seed the Kademlia DHT through `Node::add_address` and
+//! `Node::bootstrap`. They are not AutoRelay candidates: relay peers are
+//! discovered through DHT lookups and identify, and a bootstrap peer is only
+//! used for relay selection if explicitly added with `Node::add_relay_seed`.
 //!
 //! The list is multiaddrs, not resolved addresses — `/dnsaddr/...` entries
 //! are resolved by the transport at dial time — so this is a pure data table

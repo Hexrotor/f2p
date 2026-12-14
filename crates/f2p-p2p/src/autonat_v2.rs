@@ -178,7 +178,9 @@ impl AutoNatError {
             Self::PrivateAddrs => crate::Error::PrivateAddrs,
             // A wrapped failure is not a sentinel; `Transport` is the bucket
             // for it.
-            Self::Canceled | Self::Client(_) => crate::Error::Transport(self.to_string()),
+            Self::Canceled | Self::Client(_) => {
+                crate::Error::Transport(crate::redact_peer_addrs(&self.to_string()))
+            }
         }
     }
 }
@@ -301,7 +303,10 @@ impl AutoNat {
             // The failure is wrapped as `reachability check with <peer>
             // failed: <cause>`.
             .map_err(|e| {
-                AutoNatError::Client(format!("reachability check with {p} failed: {e}"))
+                AutoNatError::Client(format!(
+                    "reachability check with {} failed: {e}",
+                    crate::short_peer_id(&p)
+                ))
             })?;
         for (i, r) in reqs.iter().enumerate() {
             if r.addr == res.addr {

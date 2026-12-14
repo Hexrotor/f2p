@@ -227,7 +227,7 @@ impl NetworkBehaviour for RawStreams {
                             Err(reason) => {
                                 tracing::debug!(
                                     %protocol,
-                                    peer = %peer_id,
+                                    peer = %crate::short_peer_id(&peer_id),
                                     %reason,
                                     "resetting inbound stream: resource limit exceeded"
                                 );
@@ -286,7 +286,7 @@ impl NetworkBehaviour for RawStreams {
                         {
                             tracing::debug!(
                                 %protocol,
-                                peer = %peer_id,
+                                peer = %crate::short_peer_id(&peer_id),
                                 "dropping inbound stream: the handler queue is full"
                             );
                         }

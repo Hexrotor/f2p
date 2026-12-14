@@ -321,7 +321,7 @@ pub(crate) fn handle_event(
                 }
             }
             if let Some(dial) = state.pending_dials.remove(&connection_id) {
-                let err = || crate::Error::Transport(error.to_string());
+                let err = || crate::Error::Transport(crate::redact_peer_addrs(&error.to_string()));
                 let _ = dial.reply.send(Err(err()));
                 for waiter in dial.waiters {
                     let _ = waiter.send(Err(err()));
@@ -337,7 +337,9 @@ pub(crate) fn handle_event(
                 && let Some(waiters) = state.peer_dial_waiters.remove(&p)
             {
                 for waiter in waiters {
-                    let _ = waiter.send(Err(crate::Error::Transport(error.to_string())));
+                    let _ = waiter.send(Err(crate::Error::Transport(crate::redact_peer_addrs(
+                        &error.to_string(),
+                    ))));
                 }
             }
             // A failed seed dial is skipped and the next one tried, so the
@@ -422,10 +424,18 @@ pub(crate) fn handle_event(
                 .and_then(|ar| ar.on_listener_closed(listener_id, refused));
             match closed {
                 Some(crate::autorelay::ClosedListener::Failed(peer)) => {
-                    tracing::debug!(relay = %peer, reason = ?reason, "relay reservation failed");
+                    tracing::debug!(
+                        relay = %crate::short_peer_id(&peer),
+                        reason = %crate::redact_peer_addrs(&format!("{reason:?}")),
+                        "relay reservation failed"
+                    );
                 }
                 Some(crate::autorelay::ClosedListener::Removed(peer)) => {
-                    tracing::debug!(relay = %peer, reason = ?reason, "relay reservation ended");
+                    tracing::debug!(
+                        relay = %crate::short_peer_id(&peer),
+                        reason = %crate::redact_peer_addrs(&format!("{reason:?}")),
+                        "relay reservation ended"
+                    );
                     if let Some(tags) = state.protected.get_mut(&peer) {
                         tags.remove(AUTORELAY_TAG);
                         if tags.is_empty() {

@@ -122,7 +122,7 @@ pub(super) fn on_outbound_query_progressed(
                 .last_query_at
                 .insert(peer, tokio::time::Instant::now());
         } else {
-            tracing::debug!(peer = %peer, "evicting peer after failed liveness check");
+            tracing::debug!(peer = %crate::short_peer_id(&peer), "evicting peer after failed liveness check");
             // `RemovePeer` fires the peer-removed hook only when the peer was
             // in the table; that hook is what the node turns into
             // `peer_removed_from_connmgr`, so nothing else to do here.
@@ -153,7 +153,7 @@ pub(super) fn on_outbound_query_progressed(
             // connection count to 93, far above the intended target.
             state.fix_low_peers_pending = true;
         } else {
-            tracing::debug!(peer = %peer, "lookup check failed");
+            tracing::debug!(peer = %crate::short_peer_id(&peer), "lookup check failed");
         }
         return;
     }

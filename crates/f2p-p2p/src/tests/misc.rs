@@ -216,3 +216,22 @@ fn seed_phase_falls_through_to_saved_peers_only_when_bootstrap_fails() {
     );
     assert_eq!(s.found, 1, "the counter only moves on a success");
 }
+
+#[test]
+fn transport_error_peer_addresses_are_shortened() {
+    let peer = PeerId::random();
+    let text = format!("failed to dial /ip4/203.0.113.1/tcp/4001/p2p/{peer}: connection refused");
+    let redacted = crate::redact_peer_addrs(&text);
+    assert!(!redacted.contains(&peer.to_string()));
+    assert!(redacted.contains(&crate::short_peer_id(&peer)));
+
+    let wrong = format!("Unexpected peer ID {peer} at /ip4/203.0.113.1/tcp/4001");
+    let redacted = crate::redact_peer_addrs(&wrong);
+    assert!(!redacted.contains(&peer.to_string()));
+    assert!(redacted.contains(&crate::short_peer_id(&peer)));
+
+    assert_eq!(
+        crate::redact_peer_addrs("connection refused"),
+        "connection refused"
+    );
+}

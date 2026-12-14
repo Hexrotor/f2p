@@ -88,7 +88,9 @@ pub(crate) enum Command {
     /// The addresses go to the peerstore only: nothing else is written, and
     /// the peer enters the routing table solely through `peer_found`'s lookup
     /// check. Every peer added here also becomes a bootstrap seed that
-    /// the seeding pass redials while the table is empty.
+    /// the seeding pass redials while the table is empty, and is excluded
+    /// from automatic AutoRelay candidate intake unless `AddRelaySeed` is
+    /// called for it explicitly.
     AddAddress {
         info: PeerInfo,
         reply: oneshot::Sender<Result<()>>,
@@ -98,6 +100,12 @@ pub(crate) enum Command {
     AddAddressWithTtl {
         info: PeerInfo,
         ttl: std::time::Duration,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    /// Record a peer as an explicit AutoRelay seed candidate.
+    AddRelaySeed {
+        info: PeerInfo,
+        ttl: Option<std::time::Duration>,
         reply: oneshot::Sender<Result<()>>,
     },
     ListenAddrs {

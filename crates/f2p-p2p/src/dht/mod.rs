@@ -90,7 +90,7 @@ pub(crate) fn peer_found(
     peer: PeerId,
 ) -> Option<PeerId> {
     if !swarm.behaviour_mut().kad.useful_new_peer(&peer) {
-        tracing::trace!(peer = %peer, "peer admission: not a useful new peer");
+        tracing::trace!(peer = %crate::short_peer_id(&peer), "peer admission: not a useful new peer");
         return None;
     }
     // A peer already being probed must not get a second probe: one probe per
@@ -99,7 +99,7 @@ pub(crate) fn peer_found(
         return None;
     }
     if !state.lookup_checks.has_capacity() {
-        tracing::trace!(peer = %peer, "peer admission: no lookup-check capacity");
+        tracing::trace!(peer = %crate::short_peer_id(&peer), "peer admission: no lookup-check capacity");
         return None;
     }
     Some(peer)
@@ -134,7 +134,7 @@ pub(crate) fn valid_peer_found(swarm: &mut Swarm<Behaviour>, state: &mut State, 
         }
     }
     if !accepted {
-        tracing::debug!(%peer, "peer admission: routing table refused the peer");
+        tracing::debug!(peer = %crate::short_peer_id(&peer), "peer admission: routing table refused the peer");
         return;
     }
     if inserted {

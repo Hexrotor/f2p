@@ -136,6 +136,18 @@ fn seed_peers_are_offered_before_a_lookup_and_respect_backoff() {
 }
 
 #[test]
+fn seed_addresses_lose_their_peer_component() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let seed = PeerId::random();
+    let direct: Multiaddr = "/ip4/127.0.0.1/tcp/9".parse().unwrap();
+    let with_peer: Multiaddr = format!("{direct}/p2p/{seed}").parse().unwrap();
+    assert!(relay.add_seed(seed, vec![with_peer]));
+    assert!(relay.offer_seeds(now));
+    assert_eq!(relay.candidates[&seed].addrs, vec![direct]);
+}
+
+#[test]
 fn seeds_with_only_circuit_addresses_are_ignored() {
     let now = Instant::now();
     let mut relay = AutoRelay::new(Config::default(), now);
@@ -252,6 +264,33 @@ fn relay_disconnect_clears_accepted_listener_state() {
     assert!(relay.on_relay_disconnected(peer));
     assert!(relay.published().is_empty());
     assert!(relay.on_listener_closed(listener, false).is_none());
+}
+
+#[test]
+fn excluded_peer_is_not_auto_candidate_until_explicitly_seeded() {
+    let now = Instant::now();
+    let mut relay = AutoRelay::new(Config::default(), now);
+    let peer = PeerId::random();
+    let addr: Multiaddr = "/ip4/127.0.0.1/tcp/7".parse().unwrap();
+    relay.exclude_peer(peer, None);
+    relay.on_peer_identified(peer, vec![addr.clone()], true, false);
+    assert!(!relay.candidates.contains_key(&peer));
+
+    assert!(relay.add_seed(peer, vec![addr.clone()]));
+    assert!(!relay.excluded.contains_key(&peer));
+    relay.candidates.remove(&peer);
+    relay.on_peer_identified(peer, vec![addr], true, false);
+    assert!(relay.candidates.contains_key(&peer));
+}
+
+#[test]
+fn seed_insertion_reports_rejection() {
+    let mut relay = AutoRelay::new(Config::default(), Instant::now());
+    assert!(!relay.add_seed(PeerId::random(), Vec::new()));
+    let circuit: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{}/p2p-circuit", PeerId::random())
+        .parse()
+        .unwrap();
+    assert!(!relay.add_seed(PeerId::random(), vec![circuit]));
 }
 
 #[test]

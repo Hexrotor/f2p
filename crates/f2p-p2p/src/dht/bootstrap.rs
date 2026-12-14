@@ -146,7 +146,7 @@ fn dial_next_seed(swarm: &mut Swarm<Behaviour>, state: &mut State) {
             }
             Err(e) => {
                 // Log the failure and move on to the next seed.
-                tracing::debug!(peer = %peer, error = %e, "bootstrap seed dial failed");
+                tracing::debug!(peer = %crate::short_peer_id(&peer), error = %e, "bootstrap seed dial failed");
             }
         }
     }
@@ -189,7 +189,7 @@ pub(crate) fn seed_dial_outcome(
             return;
         }
     } else {
-        tracing::debug!(peer = %peer, "bootstrap seed dial failed");
+        tracing::debug!(peer = %crate::short_peer_id(&peer), "bootstrap seed dial failed");
     }
     dial_next_seed(swarm, state);
 }
@@ -284,7 +284,7 @@ pub(crate) fn on_seed_tick(swarm: &mut Swarm<Behaviour>, state: &mut State) {
         .collect();
     for id in expired {
         if let Some(dial) = state.seeding.saved.in_flight.remove(&id) {
-            tracing::debug!(peer = %dial.peer, "saved peer dial timed out");
+            tracing::debug!(peer = %crate::short_peer_id(&dial.peer), "saved peer dial timed out");
             state.seeding.saved.completed += 1;
         }
     }
@@ -382,7 +382,7 @@ fn start_saved_dial(
             Some(connection_id)
         }
         Err(e) => {
-            tracing::debug!(peer = %peer, error = %e, "saved peer dial failed");
+            tracing::debug!(peer = %crate::short_peer_id(&peer), error = %e, "saved peer dial failed");
             state.seeding.saved.completed += 1;
             None
         }

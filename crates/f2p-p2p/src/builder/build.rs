@@ -66,19 +66,19 @@ impl NodeBuilder {
                 (libp2p::tls::Config::new, libp2p::noise::Config::new),
                 move || yamux_config.clone(),
             )
-            .map_err(|e| Error::Transport(e.to_string()))?
+            .map_err(|e| Error::Transport(crate::redact_peer_addrs(&e.to_string())))?
             .with_quic_config(move |config| {
                 let mut config = quic_config(config);
                 config.set_traffic_sink(quic_sink);
                 config
             })
             .with_dns()
-            .map_err(|e| Error::Transport(e.to_string()))?
+            .map_err(|e| Error::Transport(crate::redact_peer_addrs(&e.to_string())))?
             .with_relay_client(
                 (libp2p::tls::Config::new, libp2p::noise::Config::new),
                 move || relay_yamux_config.clone(),
             )
-            .map_err(|e| Error::Transport(e.to_string()))?
+            .map_err(|e| Error::Transport(crate::redact_peer_addrs(&e.to_string())))?
             .with_behaviour(|_key, relay_client| {
                 let dht = &dht;
                 let protocol = libp2p::swarm::StreamProtocol::try_from_owned(dht.protocol_name())

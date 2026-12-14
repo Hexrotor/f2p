@@ -238,7 +238,7 @@ impl ConnectionHandler for Handler {
                                 Ok(scope) => Some(scope),
                                 Err(e) => {
                                     tracing::debug!(
-                                        peer = %self.remote,
+                                        peer = %crate::short_peer_id(&self.remote),
                                         %e,
                                         "resetting outbound stream: resource limit exceeded"
                                     );
@@ -267,7 +267,7 @@ impl ConnectionHandler for Handler {
                 if let Some(reply) = self.in_flight.take() {
                     reply.send(Err(match error {
                         libp2p::swarm::StreamUpgradeError::Timeout => Error::Timeout,
-                        other => Error::Transport(other.to_string()),
+                        other => Error::Transport(crate::redact_peer_addrs(&other.to_string())),
                     }));
                 }
             }

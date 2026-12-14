@@ -61,10 +61,10 @@ pub(crate) fn build_dialer() -> Result<Swarm<dummy::Behaviour>> {
             (libp2p::tls::Config::new, libp2p::noise::Config::new),
             libp2p::yamux::Config::default,
         )
-        .map_err(|e| crate::Error::Transport(e.to_string()))?
+        .map_err(|e| crate::Error::Transport(crate::redact_peer_addrs(&e.to_string())))?
         .with_quic()
         .with_dns()
-        .map_err(|e| crate::Error::Transport(e.to_string()))?
+        .map_err(|e| crate::Error::Transport(crate::redact_peer_addrs(&e.to_string())))?
         // `dummy::Behaviour` implements `NetworkBehaviour`, so `with_behaviour`
         // returns `Result<_, Infallible>`.
         .with_behaviour(|_| dummy::Behaviour)
