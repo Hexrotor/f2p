@@ -14,35 +14,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint:
-    name: Format and Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
-
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
   test:
-    name: ${{ matrix.platform }} build and test
+    name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: Linux x86_64
-            os: ubuntu-latest
+          - platform: Linux and Android
+            os: ubuntu-24.04
           - platform: Windows x86_64
             os: windows-latest
           - platform: macOS arm64
@@ -50,11 +30,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || '' }}
 
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: ${{ runner.os != 'Linux' }}
+
+      - name: Format and lint
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build
         run: cargo build --workspace --locked
@@ -62,69 +50,6 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-  cross:
-    name: ${{ matrix.platform }} cross-build
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Linux arm64
-            target: aarch64-unknown-linux-gnu
-            gcc: aarch64-linux-gnu
-          - platform: Linux armv7
-            target: armv7-unknown-linux-gnueabihf
-            gcc: arm-linux-gnueabihf
-          - platform: Android arm64
-            target: aarch64-linux-android
-          - platform: Android armv7
-            target: armv7-linux-androideabi
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
-      - name: Install Linux cross-compiler
-        if: matrix.gcc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-${{ matrix.gcc }} g++-${{ matrix.gcc }}
-
-      - name: Build and package
-        shell: bash
-        run: |
-          key=${TARGET//-/_}
-          if [[ $TARGET == *android* ]]; then
-            bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-            triple=${TARGET/armv7-/armv7a-}
-            cc="$bin/${triple}21-clang"
-            cxx="$cc++"
-            ar="$bin/llvm-ar"
-          else
-            cc=${{ matrix.gcc }}-gcc
-            cxx=${{ matrix.gcc }}-g++
-            ar=${{ matrix.gcc }}-ar
-          fi
-          export "CC_$key=$cc" "CXX_$key=$cxx" "AR_$key=$ar"
-          export "CARGO_TARGET_${key^^}_LINKER=$cc"
-          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$HOME/.rustup=/rust --remap-path-prefix=$HOME/.cargo/registry=/cargo/registry --remap-path-prefix=$GITHUB_WORKSPACE=."
-          export CFLAGS="-ffile-prefix-map=$HOME/.cargo/registry=/cargo/registry -ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$HOME=/build"
-          export CXXFLAGS="$CFLAGS"
-          cargo build --release --locked -p f2p-cli --target "$TARGET"
-          python3 scripts/check-release-paths.py "target/$TARGET/release/f2p" "$GITHUB_WORKSPACE" "$HOME"
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          python3 scripts/package-release.py "$TARGET" "v$version"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: f2p-${{ matrix.target }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
+      - name: Cross-compile Linux and Android (ARM64 and ARMv7)
+        if: runner.os == 'Linux'
+        run: bash scripts/build-linux.sh ci

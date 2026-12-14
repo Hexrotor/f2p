@@ -44,12 +44,14 @@ the patch. Check the workspace patches, lockfile and [notices](third_party/NOTIC
 ## Checking a release build
 
 CI builds and tests Linux x86-64, Windows x64 and macOS ARM64 natively.
-It also cross-compiles Linux and Android for ARM64 and ARMv7. These four
-archives are available as CI artifacts; the runner does not execute them.
+The same Ubuntu runner cross-compiles Linux and Android for ARM64 and ARMv7
+without executing the cross-built binaries. CI does not package releases.
 
 Before tagging a release, add `.github/releases/v<version>.md` with the
 English and Chinese release notes. Only a pushed tag matching the workspace
 version can publish a release. The workflow uses that file as the release body.
+After CI passes, three release builders produce seven archives: five on Ubuntu
+and one each on Windows and macOS. The publish job checksums all seven.
 
 To reproduce a package locally, build for the native target explicitly and
 use Python 3.10 or later. For example, on Linux x86-64:

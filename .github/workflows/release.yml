@@ -34,18 +34,21 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   build:
-    name: Package ${{ matrix.target }}
+    name: Package ${{ matrix.platform }}
     needs: ci
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
+            platform: Linux and Android
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
+            platform: Windows x86_64
             target: x86_64-pc-windows-msvc
           - os: macos-15
+            platform: macOS arm64
             target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
@@ -58,7 +61,8 @@ jobs:
       - name: Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: release-${{ runner.os }}
+          cache-targets: ${{ runner.os != 'Linux' }}
 
       - name: Build (Unix)
         if: runner.os != 'Windows'
@@ -72,6 +76,9 @@ jobs:
           python3 scripts/check-release-paths.py \
             "target/${{ matrix.target }}/release/f2p" \
             "$GITHUB_WORKSPACE" "$HOME"
+          if [[ $RUNNER_OS == Linux ]]; then
+            bash scripts/build-linux.sh release
+          fi
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -96,7 +103,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: f2p-${{ matrix.target }}
+          name: release-${{ runner.os }}
           path: |
             dist/*.tar.gz
             dist/*.zip
@@ -118,7 +125,7 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: f2p-*
+          pattern: release-*
           path: dist
           merge-multiple: true
 
