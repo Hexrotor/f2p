@@ -7,91 +7,36 @@
 [![Downloads](https://img.shields.io/github/downloads/Hexrotor/f2p/total)](https://github.com/Hexrotor/f2p/releases)
 [![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-F2P is a TCP and UDP port forwarding tool built on libp2p. It discovers peers
-through the Kademlia DHT and uses IPv6 or UDP hole punching to connect them
-directly. You can reach services on a remote network without running a public
-server of your own.
+F2P lets you access remote TCP and UDP services over a direct peer-to-peer connection.
+It uses libp2p to find peers and connects them over IPv6 or through UDP hole punching.
+You don't need to run a public server.
 
 ## Installation
 
-**Server and client are two modes of the same `f2p` program.** Choose a download
-for each host by operating system and processor architecture, not by role.
+[Download F2P](https://github.com/Hexrotor/f2p/releases/latest) or [build from source](CONTRIBUTING.md#building-from-source).
+**Both hosts run the same `f2p` program.** Choose the mode during setup.
 
-Download the archive from [Releases](https://github.com/Hexrotor/f2p/releases)
-or [build from source](CONTRIBUTING.md#building-from-source). Extract the archive,
-open a terminal in the directory containing the executable and run the command
-for your platform:
-
-| Platform | Archive filename suffix | Start command |
-| --- | --- | --- |
-| Linux x86-64 | `linux_amd64.tar.gz` | `./f2p` |
-| Linux ARM64 | `linux_arm64.tar.gz` | `./f2p` |
-| Linux ARMv7 (hard-float) | `linux_armv7.tar.gz` | `./f2p` |
-| Android ARM64 | `android_arm64.tar.gz` | `./f2p` |
-| Android ARMv7 | `android_armv7.tar.gz` | `./f2p` |
-| macOS on Apple silicon | `darwin_arm64.tar.gz` | `./f2p` |
-| Windows x64 | `windows_amd64.zip` | `.\f2p.exe` (PowerShell) |
-
-The Android archives contain a command-line executable, not an APK. Extract them in a terminal app's home directory. On Linux, Android and macOS, run `chmod +x ./f2p` if needed.
-
-> F2P was rewritten in Rust in version 0.3. If you're using 0.2.x or earlier,
-> we recommend upgrading both the server and client to the latest release and
-> generating fresh configurations on both ends.
-
-## How it works
-
-Run the server on any host that can reach the target service. The client looks
-up the server by its Peer ID, connects to it and maps a local port to the
-remote service.
-
-When both peers are behind NAT, libp2p can use its built-in relays to put them
-in contact and coordinate hole punching (DCUtR). If that attempt fails, F2P
-uses STUN to classify both NATs and selects a UDP hole-punching strategy for
-that combination. Once the hole punch succeeds, traffic flows directly between
-the two peers.
+> F2P was rewritten in Rust in v0.3. If you're upgrading from v0.2.x or earlier, update both hosts and generate fresh configurations.
 
 ## Usage
 
-F2P looks for `config.toml` in the **current working directory**. If the file
-is missing, the setup wizard asks `Are you setting up a server? (y/n)`, writes
-the configuration and exits. After editing it, repeat the start command above
-from the same directory.
+Run `f2p` on each host. If the current directory has no `config.toml`, the setup wizard asks
+`Are you setting up a server? (y/n)`, writes the configuration and exits.
 
-1. **Server:** On a host that can reach the target service, answer `y`
-   (`is_server = true`). At the next prompt, answer `y` to set a connection
-   password or `n` to skip it. In the generated file, set the service's
-   `target` and change `enabled` to `true`. Start F2P again, note the printed
-   `Peer ID` and leave it running.
-2. **Client:** On the host where you want to use the service, answer `n`
-   (`is_server = false`) and enter the server's Peer ID. Enable the service
-   with the same name, set `local` and start F2P. Enter the server password
-   if prompted.
+1. **On the host that can reach the service**, answer `y` and choose whether to require a connection password. In `config.toml`, set the service's `target` and `enabled = true`. Run `f2p` again and copy its `Peer ID`.
+2. **On the host where you want to use the service**, answer `n` and enter that Peer ID. Enable the service with the same `name`, set `local` and run `f2p` again. Enter the password if prompted.
 
-The client starts listening on `local` after the first successful connection.
-To verify forwarding, use the application that normally connects to the service.
-For example, if SSH is running on port `22` of the target host and you enabled
-the `ssh` mapping below, run `ssh -p 2222 your-user@127.0.0.1` in another client
-terminal. You should be able to log in to the target host.
+Once connected, use the service at its `local` address. For example, the SSH mapping below lets you run `ssh -p 2222 user@127.0.0.1`.
 
-To use another configuration file, append `-c server.toml` or `-c client.toml`
-to the start command. The `is_server` setting selects the mode, not the filename.
-
-**Edit the files generated on each host.** The examples leave `[identity]`
-blank for privacy. Keep each host's own private key and Peer ID. Do not copy
-the server's configuration to the client.
+Use `f2p -c <path>` to select another configuration file. The `is_server` field determines the mode.
 
 ### Forward multiple services
 
-Each `[[server.services]]` entry defines a service. The client selects it by
-`name` in a matching `[[client.services]]` entry. This example forwards SSH
-and Minecraft Bedrock through one pair of F2P instances. `ssh` uses TCP only.
-`bedrock` uses both TCP and UDP on one port and has its own service password.
+Each `[[server.services]]` entry defines a service. The client selects it by `name` in `[[client.services]]`.
+Here `ssh` forwards TCP only, while `bedrock` forwards both TCP and UDP on the same port and has its own password.
 
-The wizard creates both services disabled and without service passwords.
-Enable only the services you need. You can usually leave `[common]` unchanged.
-To protect `bedrock`, add the `password` line shown below to the `bedrock`
-entry on each host. Replace `<bedrock-password>` with the same password on
-both ends. Omit that line if you don't need a service password.
+Edit the file generated on **each host**. Keep its `[identity]` values, shown blank below.
+Replace `<bedrock-password>` on both hosts or omit both `password` lines for that service.
 
 #### Server mode: `config.toml`
 
@@ -129,7 +74,8 @@ listen = [                     # Peer addresses; port 0 lets the OS choose
   "/ip6/::/udp/0/quic-v1",
 ]
 log_level = "info"
-stun_servers = []                    # Use the defaults or specify at least two servers
+# [] uses the built-in list. Custom lists need at least two servers.
+stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false  # Exclude private and CGNAT addresses by default
 zstd_level = 15
 zstd_min_size_b = 256
@@ -171,7 +117,8 @@ listen = [
   "/ip6/::/udp/0/quic-v1",
 ]
 log_level = "info"
-stun_servers = []
+# [] uses the built-in list. Custom lists need at least two servers.
+stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false
 zstd_level = 15
 zstd_min_size_b = 256

@@ -109,4 +109,13 @@ choice for each service.
 | `stun_servers` | Public defaults. Provide at least two STUN servers for NAT classification when overriding. |
 | `allow_private_punch_targets` | `false`. Only enable for peers known to share a private network or carrier NAT. |
 
+### STUN
+
+Set `stun_servers` in the existing `[common]` section. Use at least two different `host:port` entries, or `[]` for the built-in list. If Google or Cloudflare is unreachable, these addresses are alternatives for networks in mainland China. Availability varies by network.
+
+```toml
+[common]
+stun_servers = ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"]
+```
+
 See [Troubleshooting](troubleshooting.md) for listener and connection problems.

@@ -81,4 +81,13 @@ F2P 启动时只为当前模式和已启用的服务读取进程环境变量或�
 | `stun_servers` | 默认使用公共 STUN 服务。自行指定时，NAT 分类需要至少两台服务器。 |
 | `allow_private_punch_targets` | 默认 `false`。仅在确认双方处于同一私网或同一运营商 NAT 时考虑开启。 |
 
+### STUN
+
+在已有的 `[common]` 中设置 `stun_servers`。自定义时按 `主机:端口` 填写至少两个不同的地址，设为 `[]` 可恢复内置列表。若当前网络无法访问 Google 或 Cloudflare，可尝试以下国内地址，可用性取决于所在网络。
+
+```toml
+[common]
+stun_servers = ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"]
+```
+
 连接或监听异常时，请参阅[常见问题](troubleshooting.zh-CN.md)。

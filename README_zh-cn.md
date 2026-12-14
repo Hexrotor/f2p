@@ -7,52 +7,30 @@
 [![Downloads](https://img.shields.io/github/downloads/Hexrotor/f2p/total)](https://github.com/Hexrotor/f2p/releases)
 [![MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-F2P 是一个基于 libp2p 的远程端口转发工具，支持 TCP 和 UDP。F2P 通过 Kademlia DHT 发现节点，利用 IPv6 或 UDP 打洞建立点对点连接，无需自建公网服务器即可远程访问内网服务。
+F2P 用于远程访问 TCP 和 UDP 服务。它通过 libp2p 发现节点，利用 IPv6 或 UDP 打洞建立点对点直连，无需自建公网服务器。
 
 ## 安装
 
-**服务端和客户端是 `f2p` 的两种运行模式。** 两端都使用同一个程序，下载时只需区分操作系统和处理器架构。
+从 [Releases](https://github.com/Hexrotor/f2p/releases/latest) 下载 F2P，或[从源码构建](CONTRIBUTING.md#building-from-source)。**两端使用同一个 `f2p` 程序**，首次运行时选择模式。
 
-从 [Releases](https://github.com/Hexrotor/f2p/releases) 下载各自主机对应的压缩包，或[从源码构建](CONTRIBUTING.md#building-from-source)。解压后，在终端中进入可执行文件所在的目录，按下表运行：
-
-| 系统与架构 | 压缩包文件名后缀 | 启动命令 |
-| --- | --- | --- |
-| Linux x86-64 | `linux_amd64.tar.gz` | `./f2p` |
-| Linux ARM64 | `linux_arm64.tar.gz` | `./f2p` |
-| Linux ARMv7（硬浮点） | `linux_armv7.tar.gz` | `./f2p` |
-| Android ARM64 | `android_arm64.tar.gz` | `./f2p` |
-| Android ARMv7 | `android_armv7.tar.gz` | `./f2p` |
-| macOS Apple 芯片 | `darwin_arm64.tar.gz` | `./f2p` |
-| Windows x64 | `windows_amd64.zip` | `.\f2p.exe`（PowerShell） |
-
-Android 压缩包内是命令行程序，不是 APK，请在终端应用的主目录中解压。Linux、Android 和 macOS 下若缺少执行权限，先运行 `chmod +x ./f2p`。
-
-> F2P 自 0.3 起已用 Rust 重写。若仍在使用 0.2.x 或更早版本，建议将服务端和客户端一起升级到最新版，并重新生成配置。
-
-## 工作原理
-
-服务端部署在能访问目标服务的任意主机上。客户端通过服务端的 Peer ID 查找并连接服务端，将本地端口映射到远端服务。
-
-当双方都在 NAT 后面时，libp2p 可以先通过内置的中继机制让两端取得联系，再协调双方打洞（DCUtR）。如果打洞未成功，F2P 会通过 STUN 判断两端的 NAT 类型，选择相应的策略再次尝试 UDP 打洞。打洞成功后，转发流量直接在两端之间传输。
+> F2P 自 0.3 起已用 Rust 重写。若仍在使用 0.2.x 或更早版本，建议两端一起升级并重新生成配置。
 
 ## 使用
 
-F2P 默认读取**当前工作目录**下的 `config.toml`。首次启动时若文件不存在，向导会询问 `Are you setting up a server? (y/n)`，生成配置后退出。编辑配置后，在同一目录再次执行上表中的启动命令。
+在两台主机上分别运行 `f2p`。若当前目录下没有 `config.toml`，向导会询问 `Are you setting up a server? (y/n)`，生成配置后退出。
 
-1. **服务端**：在能访问目标服务的主机上选 `y`（`is_server = true`）。向导接着会询问是否设置连接密码，选 `y` 设置或 `n` 跳过。生成配置后，设置服务的 `target`，将 `enabled` 改为 `true`。再次启动，记下打印的 `Peer ID`，保持程序运行。
-2. **客户端**：在需要访问服务的主机上选 `n`（`is_server = false`），填入上一步的 Peer ID。启用同名服务，设置本地监听地址 `local`，再启动程序。若服务端设有连接密码，按提示输入。
+1. **在能访问目标服务的主机上**选 `y`，按提示决定是否设置连接密码。在 `config.toml` 中填写服务的 `target`，将 `enabled` 设为 `true`。再次运行 `f2p`，记下输出的 `Peer ID`。
+2. **在需要使用服务的主机上**选 `n`，输入上一步的 Peer ID。启用同名服务，设置本地监听地址 `local`，再次运行 `f2p`。若设置了连接密码，按提示输入。
 
-客户端首次连上后才开始监听 `local`。用对应的应用访问这个地址即可验证转发。例如，若下例中的 SSH 服务已经在目标主机的 `22` 端口运行，在客户端另开终端执行 `ssh -p 2222 用户名@127.0.0.1`，应能登录目标主机。
+连接成功后，通过 `local` 地址访问服务。例如，按下方的 SSH 配置，可以执行 `ssh -p 2222 用户名@127.0.0.1` 登录目标主机。
 
-要指定其他配置文件，可在启动命令后加 `-c server.toml` 或 `-c client.toml`。运行模式由文件里的 `is_server` 决定，与文件名无关。
-
-**请直接编辑各自生成的配置文件。** 下例将 `[identity]` 留空以隐藏身份信息。保留两端各自的私钥和 Peer ID，不要将服务端的配置复制到客户端。
+可用 `f2p -c <路径>` 指定配置文件。运行模式由 `is_server` 决定。
 
 ### 同时转发多个服务
 
-每个 `[[server.services]]` 定义一个服务，客户端用 `[[client.services]]` 按 `name` 引用。下面用同一对 F2P 实例转发 SSH 和 Minecraft 基岩版。`ssh` 只转发 TCP，`bedrock` 在同一端口转发 TCP 和 UDP，并单独设置服务密码。
+每个 `[[server.services]]` 定义一个服务，客户端在 `[[client.services]]` 中按 `name` 引用。下例中，`ssh` 只转发 TCP，`bedrock` 在同一端口同时转发 TCP 和 UDP，并设有独立的服务密码。
 
-向导生成的配置包含这两个服务，默认都未启用，也没有服务密码。只启用需要的服务即可，通常不必修改 `[common]`。要为 `bedrock` 设置服务密码，按下例在两端的 `bedrock` 条目中各加一行 `password`，将 `<bedrock-password>` 换成相同的自定义密码。不需要时省略这一行。
+请分别编辑两端生成的配置文件，保留各自的 `[identity]`，示例中已留空。将两端的 `<bedrock-password>` 换成相同的密码；不需要服务密码时，删除两端该服务的 `password` 行。
 
 #### 服务端模式的 `config.toml`
 
@@ -90,7 +68,8 @@ listen = [                     # 节点监听地址，端口 0 由系统分配
   "/ip6/::/udp/0/quic-v1",
 ]
 log_level = "info"
-stun_servers = []                    # 留空使用默认服务器，自定义时至少填两台
+# [] 使用内置列表；自定义时至少填写两个地址。
+stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false  # 默认不向私网或 CGNAT 地址打洞
 zstd_level = 15
 zstd_min_size_b = 256
@@ -132,7 +111,8 @@ listen = [
   "/ip6/::/udp/0/quic-v1",
 ]
 log_level = "info"
-stun_servers = []
+# [] 使用内置列表；自定义时至少填写两个地址。
+stun_servers = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
 allow_private_punch_targets = false
 zstd_level = 15
 zstd_min_size_b = 256
