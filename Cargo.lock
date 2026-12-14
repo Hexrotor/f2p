@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anstream",
  "anyhow",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "bcrypt",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "f2p-config",
  "f2p-net",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-net"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "f2p-config",
  "f2p-p2p",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-p2p"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "default-net",
  "futures",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hex",
  "prost",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "f2p-punch"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aws-lc-rs",
  "f2p-proto",

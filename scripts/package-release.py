@@ -153,6 +153,6 @@ def package(target, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("version", help="version tag matching f2p-cli (e.g. v0.3.0)")
+    parser.add_argument("version", help="version tag matching f2p-cli (e.g. v0.3.1)")
     args = parser.parse_args()
     package(args.target, args.version)
