@@ -13,7 +13,12 @@ fn examples(readme: &str) -> Vec<Config> {
             }
             let config = Config::from_toml(text).unwrap();
             assert!(config.unknown_keys.is_empty());
-            assert_eq!(config.common, CommonConfig::for_generation());
+            let mut expected = CommonConfig::for_generation();
+            expected.stun_servers = vec![
+                "stun.l.google.com:19302".into(),
+                "stun.cloudflare.com:3478".into(),
+            ];
+            assert_eq!(config.common, expected);
             config
         })
         .collect()
