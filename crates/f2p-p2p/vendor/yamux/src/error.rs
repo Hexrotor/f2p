@@ -27,8 +27,7 @@ pub enum ConnectionError {
     /// A window update operation was rejected because the supplied credit
     /// is invalid for the current flow-control window (e.g. overflow).
     InvalidWindowUpdate,
-    /// A keep-alive PING was not answered within the configured timeout, i.e.
-    /// go-yamux's `ErrKeepAliveTimeout` (`const.go`).
+    /// A keep-alive PING was not answered within the configured timeout.
     KeepAliveTimeout,
 }
 

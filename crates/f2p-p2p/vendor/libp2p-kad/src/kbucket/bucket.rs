@@ -85,20 +85,17 @@ pub struct Node<TKey, TVal> {
     pub key: TKey,
     /// The associated value.
     pub value: TVal,
-    /// go's `PeerInfo.replaceable` (`go-libp2p-kbucket table.go:243`).
+    /// Whether the peer may be evicted to make room in a full bucket.
     ///
-    /// go passes `isBootsrapping` into `TryAddPeer`, so every peer admitted
-    /// while the routing table is still empty is marked replaceable, and
-    /// `MarkAllPeersIrreplaceable` clears the flag on all of them at once
-    /// (`table.go:307-320`, driven by `rtPeerLoop`'s timer at
-    /// `go-libp2p-kad-dht dht.go:600-601`). `addPeer` then evicts a
-    /// replaceable peer to make room in a full bucket
-    /// (`table.go:275-298`).
+    /// Every peer admitted while the routing table is still empty is marked
+    /// replaceable, and `mark_all_irreplaceable` clears the flag on all of
+    /// them at once, closing the bootstrap window. A full bucket then evicts
+    /// a replaceable peer to admit a newcomer.
     ///
-    /// Stock libp2p has no such flag: it approximates go by treating every
-    /// *disconnected* peer as replaceable. That is a different rule — a
-    /// disconnected peer go considers irreplaceable would still be evicted —
-    /// and it is why the table kept admitting peers go would have rejected.
+    /// Treating every *disconnected* peer as replaceable would be a different
+    /// rule — a disconnected peer that is meant to be irreplaceable would
+    /// still be evicted — and would let the table admit peers it should
+    /// reject.
     pub replaceable: bool,
 }
 
@@ -379,12 +376,11 @@ where
         }
     }
 
-    /// go's `bucket.pushFront` (`go-libp2p-kbucket bucket.go:123-125`): the
-    /// newcomer is appended even though that momentarily exceeds the bucket's
-    /// capacity. `addPeer` orders the push **before** removing the victim
-    /// (`table.go:282-296`) so a bucket of size one is never momentarily
-    /// empty. rust's [`KBucket::insert`] refuses a full bucket, so the
-    /// replaceable-eviction path needs this variant.
+    /// Appends a newcomer even though that momentarily exceeds the bucket's
+    /// capacity. The push is ordered **before** removing the victim so a
+    /// bucket of size one is never momentarily empty. [`KBucket::insert`]
+    /// refuses a full bucket, so the replaceable-eviction path needs this
+    /// variant.
     pub(crate) fn push_over_capacity(&mut self, node: Node<TKey, TVal>, status: NodeStatus) {
         // Same placement as `insert` with a free slot: connected nodes go at
         // the end, disconnected ones precede the first connected node.
@@ -445,10 +441,8 @@ where
         }
     }
 
-    /// go's `bucket.min(func(p1, p2) bool { return p1.replaceable })`
-    /// (`go-libp2p-kbucket table.go:275-277`): the first replaceable entry, if
-    /// any. go then re-checks `.replaceable` before evicting
-    /// (`table.go:279`), which is what this returns `Option` for.
+    /// The first replaceable entry, if any. The caller re-checks the flag
+    /// before evicting, which is what returning `Option` supports.
     pub(crate) fn replaceable_key(&self) -> Option<&TKey> {
         self.nodes
             .iter()
@@ -456,7 +450,7 @@ where
             .map(|n| &n.key)
     }
 
-    /// go's `MarkAllPeersIrreplaceable` (`table.go:307-320`) for one bucket.
+    /// Clears the `replaceable` flag on every entry in this bucket.
     pub(crate) fn mark_all_irreplaceable(&mut self) {
         for node in self.nodes.iter_mut() {
             node.replaceable = false;

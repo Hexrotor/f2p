@@ -137,9 +137,8 @@ impl HandleInnerEvent for AsClient<'_> {
 
                 actions.push_back(ToSwarm::GenerateEvent(Event::OutboundProbe(event)));
 
-                // go's background loop does not record an observation for a
-                // refused dial: `IsDialRefused(err)` only sets `forceProbe`
-                // (`autonat.go:216-220`). A server that rate-limited us says
+                // A refused dial is not recorded as an observation; it only
+                // schedules a retry. A server that rate-limited us says
                 // nothing about our reachability, so it must not erode the
                 // confidence that gates the service.
                 if matches!(response.result, Err(ResponseError::DialRefused)) {
@@ -205,10 +204,9 @@ impl AsClient<'_> {
                 let probe_id = self.probe_id.next();
                 let event = match self.do_probe(probe_id, addresses) {
                     Ok(peer) => OutboundProbeEvent::Request { probe_id, peer },
-                    // go's `tryProbe` returns early when there is no peer to
-                    // probe (`autonat.go:375-378`), so no observation reaches
-                    // `recordObservation`: a probe that never happened is not
-                    // evidence about our reachability.
+                    // When there is no peer available to probe, no
+                    // observation is recorded: a probe that never happened is
+                    // not evidence about our reachability.
                     Err(error) => OutboundProbeEvent::Error {
                         probe_id,
                         peer: None,
@@ -326,9 +324,8 @@ impl AsClient<'_> {
             reported_status,
             self.config.confidence_max,
         );
-        // Delay with the (usually longer) refresh-interval once the status is
-        // settled; go derives this in `scheduleProbe` from the same two
-        // fields (`autonat.go:274-281`).
+        // Delay with the (usually longer) refresh interval once the status is
+        // settled, i.e. confidence reached its maximum.
         if flipped.is_none() && *self.confidence >= self.config.confidence_max {
             self.schedule_next_probe(self.config.refresh_interval);
         }
@@ -336,19 +333,15 @@ impl AsClient<'_> {
     }
 }
 
-/// go's `recordObservation` (`p2p/host/autonat/autonat.go:315-373`) over the
-/// two fields it mutates. Returns the previous status when the status flipped.
+/// Updates the NAT status and confidence from a single observation and
+/// returns the previous status when the status flipped.
 ///
-/// The three observations are not symmetric in go, and the asymmetries are
-/// load-bearing for the service:
+/// The three observations are intentionally asymmetric:
 ///
-/// * `Public` flips **immediately**, ignoring confidence — "Aggressively
-///   switch to public from other states ignoring confidence"
-///   (`autonat.go:321-333`);
-/// * `Private` erodes confidence first and flips at zero
-///   (`autonat.go:338-356`);
-/// * `Unknown` also erodes confidence and flips at zero, and a flip to
-///   Unknown **enables** the service (`autonat.go:357-368`).
+/// * `Public` flips **immediately**, ignoring confidence;
+/// * `Private` erodes confidence first and flips at zero;
+/// * `Unknown` also erodes confidence and flips at zero; a flip to `Unknown`
+///   enables the service.
 pub(crate) fn record_observation(
     nat_status: &mut NatStatus,
     confidence: &mut usize,
@@ -359,13 +352,13 @@ pub(crate) fn record_observation(
 
     if reported_status.is_public() {
         if !nat_status.is_public() {
-            // `autonat.go:321-333`.
+            // A change to Public flips regardless of confidence.
             *confidence = 0;
             *nat_status = reported_status;
             return Some(old_status);
         }
         // Same status, possibly a different public address: count the
-        // confirmation and adopt the address (`autonat.go:331-335`).
+        // confirmation and adopt the address.
         if *confidence < confidence_max {
             *confidence += 1;
         }
@@ -376,8 +369,7 @@ pub(crate) fn record_observation(
     if matches!(reported_status, NatStatus::Private) {
         if !matches!(nat_status, NatStatus::Private) {
             if *confidence > 0 {
-                // "don't just flip to private, reduce confidence first"
-                // (`autonat.go:340-342`).
+                // Don't flip to private immediately; erode confidence first.
                 *confidence -= 1;
                 return None;
             }
@@ -385,7 +377,7 @@ pub(crate) fn record_observation(
             *nat_status = NatStatus::Private;
             return Some(old_status);
         }
-        // Already private: count the confirmation (`autonat.go:353-356`).
+        // Already private: count the confirmation.
         if *confidence < confidence_max {
             *confidence += 1;
         }
@@ -393,8 +385,7 @@ pub(crate) fn record_observation(
         return None;
     }
 
-    // `Unknown`: "don't just flip to unknown, reduce confidence first"
-    // (`autonat.go:357-359`).
+    // Unknown: don't flip immediately; erode confidence first.
     if *confidence > 0 {
         *confidence -= 1;
         return None;
@@ -424,18 +415,17 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// Mirror of `p2p/host/autonat/autonat_test.go:289-320`
-    /// (`TestRecordObservation` and its neighbours): the exact sequence go
-    /// asserts, replayed through [`record_observation`].
+    /// Replays the observation-state transition sequence through
+    /// [`record_observation`].
     #[test]
-    fn record_observation_matches_go_autonat_test() {
+    fn record_observation_matches_expected() {
         const MAX: usize = 3;
-        // `confidence starts at 0 and status is Unknown` (`autonat.go:127-128`).
+        // Confidence starts at 0 and status is Unknown.
         let mut status = NatStatus::Unknown;
         let mut confidence = 0usize;
 
-        // "a single recording should have confidence still at 0, and
-        // transition to private quickly" (`autonat_test.go:289-293`).
+        // A single recording leaves confidence at 0 and transitions to
+        // Private quickly.
         assert_eq!(
             record_observation(&mut status, &mut confidence, NatStatus::Private, MAX),
             Some(NatStatus::Unknown)
@@ -443,9 +433,8 @@ mod tests {
         assert!(matches!(status, NatStatus::Private));
         assert_eq!(confidence, 0);
 
-        // "stronger public confidence should be harder to undo"
-        // (`autonat_test.go:295-298`): the first Public ignores confidence and
-        // flips immediately (`autonat.go:321-333`).
+        // Stronger public confidence should be harder to undo: the first
+        // Public ignores confidence and flips immediately.
         assert_eq!(
             record_observation(&mut status, &mut confidence, NatStatus::Public(addr("/ip4/1.2.3.4/tcp/1")), MAX),
             Some(NatStatus::Private)
@@ -464,8 +453,7 @@ mod tests {
         );
         assert_eq!(confidence, 2);
 
-        // A single Private observation only erodes confidence
-        // (`autonat.go:340-342`).
+        // A single Private observation only erodes confidence.
         assert_eq!(
             record_observation(&mut status, &mut confidence, NatStatus::Private, MAX),
             None
@@ -473,7 +461,7 @@ mod tests {
         assert!(status.is_public());
         assert_eq!(confidence, 1);
 
-        // Unknown erodes too (`autonat.go:357-359`).
+        // Unknown erodes confidence too.
         assert_eq!(
             record_observation(&mut status, &mut confidence, NatStatus::Unknown, MAX),
             None
@@ -481,8 +469,8 @@ mod tests {
         assert_eq!(confidence, 0);
         assert!(status.is_public());
 
-        // With confidence at zero the next Unknown flips and — in go —
-        // enables the service (`autonat.go:362-366`).
+        // With confidence at zero the next Unknown flips and enables the
+        // service.
         assert_eq!(
             record_observation(&mut status, &mut confidence, NatStatus::Unknown, MAX),
             Some(NatStatus::Public(addr("/ip4/1.2.3.4/tcp/1")))
@@ -492,8 +480,8 @@ mod tests {
 
     #[test]
     fn public_flip_ignores_confidence() {
-        // go switches to public "aggressively … ignoring confidence"
-        // (`autonat.go:321-322`): full confidence in Private does not stop it.
+        // Switching to public is aggressive and ignores confidence: full
+        // confidence in Private does not stop it.
         let mut status = NatStatus::Private;
         let mut confidence = 3usize;
         let public = NatStatus::Public(addr("/ip4/5.6.7.8/tcp/9"));
@@ -507,8 +495,8 @@ mod tests {
 
     #[test]
     fn same_public_address_does_not_report_a_flip() {
-        // `autonat.go:330-335`: a different public address updates the status
-        // without an event.
+        // A different public address updates the status without emitting an
+        // event.
         let old = NatStatus::Public(addr("/ip4/1.1.1.1/tcp/1"));
         let mut status = old.clone();
         let mut confidence = 0usize;

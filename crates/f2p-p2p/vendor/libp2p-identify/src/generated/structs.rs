@@ -9,7 +9,7 @@ pub struct Identify {
     /// agentVersion is like a UserAgent string in browsers, or client version in bittorrent
     /// includes the client name and client.
     ///
-    /// e.g. go-ipfs/0.1.0
+    /// e.g. ipfs/0.1.0
     #[prost(string, optional, tag = "6")]
     pub agent_version: ::core::option::Option<::prost::alloc::string::String>,
     /// publicKey is this node's public key (which also gives its node.ID)

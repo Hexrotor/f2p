@@ -190,8 +190,8 @@ impl ResourceManager {
         Ok(StreamScope::new(stream, dir))
     }
 
-    /// Reserve memory on the system scope, the same accounting used for the
-    /// AutoNATv2 request buffer.
+    /// Reserve memory on the system scope for callers that explicitly charge
+    /// buffers; the transport stack does not report its internal allocations.
     pub fn reserve_memory(&self, size: i64, prio: u8) -> Result<(), crate::Error> {
         self.system
             .reserve_memory(size, prio)

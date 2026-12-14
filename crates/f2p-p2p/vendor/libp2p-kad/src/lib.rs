@@ -82,9 +82,9 @@ use libp2p_swarm::StreamProtocol;
 pub use protocol::{ConnectionType, KadPeer};
 pub use query::QueryId;
 pub use record::{Key as RecordKey, ProviderRecord, Record, store};
-/// go's default record validators (`internal/config/config.go:125-142`). The
-/// main crate's tests exercise them, since this vendored crate is not a
-/// workspace member and its own `#[cfg(test)]` never runs.
+/// The default record validators. The main crate's tests exercise them, since
+/// this vendored crate is not a workspace member and its own `#[cfg(test)]`
+/// never runs.
 pub use records::validators;
 
 /// The `k` parameter of the Kademlia specification.
@@ -115,13 +115,12 @@ pub const ALPHA_VALUE: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
 pub const PROTOCOL_NAME: StreamProtocol = protocol::DEFAULT_PROTO_NAME;
 
-/// go's `PeerIDPreimageMaxCpl` (`go-libp2p-kbucket util.go:20-22`): the largest
-/// CPL for which a peer-ID preimage can be generated, because the prefix is
-/// only 16 bits wide.
+/// The largest CPL for which a peer-ID preimage can be generated, because the
+/// prefix is only 16 bits wide.
 pub const MAX_CPL_FOR_REFRESH: usize = 15;
 
-/// go's `keyPrefixMap` (`go-libp2p-kbucket bucket_prefixmap.go`), exposed so
-/// the wrapper can pin it against the values go's generator produced.
+/// Precomputed prefix table indexed by the 16-bit target prefix used when
+/// generating a peer-ID preimage for a refresh lookup.
 pub fn key_prefix_map() -> &'static [u32; 65536] {
     &bucket_prefixmap::KEY_PREFIX_MAP
 }
@@ -130,8 +129,7 @@ pub fn key_prefix_map() -> &'static [u32; 65536] {
 #[cfg(test)]
 const SHA_256_MH: u64 = 0x12;
 
-/// Restores `Gen::gen_range` (removed in quickcheck 1.1) for the upstream
-/// tests, which are kept verbatim so they can be diffed against the published
-/// crate.
+/// Restores `Gen::gen_range` (removed in quickcheck 1.1) for tests that use
+/// the older quickcheck RNG API.
 #[cfg(test)]
 mod test_util;

@@ -72,11 +72,10 @@ pub struct ClosestPeersIterConfig {
     /// The `β` parameter in the Kademlia paper: how many of the closest peers
     /// must have answered before the lookup may stop.
     ///
-    /// go-libp2p sets this to `DefaultResiliency = 3` on the Amino DHT and
-    /// terminates as soon as the β closest live peers have all responded
-    /// (`query.go:isLookupTermination`). rust's stock iterator instead waits
-    /// for `num_results` (k = 20) *successful* responses, which on a public DHT
-    /// costs many extra dial rounds per lookup.
+    /// Defaults to 3. The lookup terminates as soon as the β closest live peers
+    /// have all responded. Waiting for `num_results` (k = 20) *successful*
+    /// responses instead would cost many extra dial rounds per lookup on a
+    /// public DHT.
     pub beta: NonZeroUsize,
 
     /// The timeout for a single peer.
@@ -175,16 +174,16 @@ impl ClosestPeersIter {
         let key = Key::from(*peer);
         let distance = key.distance(&self.target);
 
-        // go's `updateState` (`query.go:519-524`) adds every heard peer
-        // *before* it looks at the responder's own state, and the two are
-        // independent: a response that arrives for a peer whose request was
-        // already settled (a concurrent dial to the same peer, a stream the
-        // other side closed) still contributes its closer peers. Returning
-        // early there drops the whole response — and when that response was
-        // the one carrying the target, the lookup never hears of it.
+        // Every heard peer is added *before* looking at the responder's own
+        // state, and the two are independent: a response that arrives for a
+        // peer whose request was already settled (a concurrent dial to the same
+        // peer, a stream the other side closed) still contributes its closer
+        // peers. Returning early there drops the whole response — and when that
+        // response was the one carrying the target, the lookup never hears of
+        // it.
         //
         // The return value is only "this call transitioned the responder to
-        // Succeeded", which is what go's `stats.success` counts.
+        // Succeeded", which is what `stats.success` counts.
         let transitioned = if let Entry::Occupied(mut e) = self.closest_peers.entry(distance)
             && matches!(e.get().state, PeerState::Waiting)
         {
@@ -315,12 +314,10 @@ impl ClosestPeersIter {
         self.waiting().any(|p| peer == p)
     }
 
-    /// Returns the peers that answered the query successfully — go's
-    /// `PeerQueried` state.
+    /// Returns the peers that answered the query successfully.
     ///
-    /// go's follow-up phase dials only `PeerHeard`/`PeerWaiting`
-    /// (`query.go:115-120`); this is what lets the caller skip the peers that
-    /// are already known to be reachable.
+    /// The follow-up phase dials only peers that did not answer; this is what
+    /// lets the caller skip the peers that are already known to be reachable.
     pub fn succeeded(&self) -> impl Iterator<Item = &PeerId> {
         self.closest_peers
             .values()
@@ -338,26 +335,20 @@ impl ClosestPeersIter {
 
         // No per-peer deadline is applied here.
         //
-        // go has exactly one: `dhtReadMessageTimeout = 10 * time.Second`
-        // (`internal/net/message_manager.go:28`), enforced by the request
-        // itself. `queryPeer` returns an error when it fires and the peer
-        // becomes `PeerUnreachable` only then (`query.go:428-450`). The
-        // handler enforces the same deadline on the same request
-        // (`DEFAULT_SUBSTREAMS_TIMEOUT_S = 10s`, `protocol.rs:63`) and reports
-        // `HandlerEvent::QueryError` (`handler.rs:755-762`), which reaches
-        // `on_failure`.
+        // The only deadline is the RPC read timeout (10 s, enforced by the
+        // request itself). When it fires, the handler reports
+        // `HandlerEvent::QueryError`, which reaches `on_failure`.
         //
         // Only release a peer's slot when the request completes or fails.
         // A separate lookup timer could remove an in-flight peer from the
         // β window and end the lookup early, or allow more than α requests
         // to run concurrently.
 
-        // go's `isLookupTermination` (`query.go:381-389`): the lookup may stop
-        // once the β closest *live* peers have all answered. A closer peer that
-        // is still heard-but-unqueried or in flight blocks termination, which
-        // is what makes go's result set the true k closest rather than the
-        // first β that happened to reply.
-        if self.go_lookup_termination() {
+        // The lookup may stop once the β closest *live* peers have all
+        // answered. A closer peer that is still heard-but-unqueried or in
+        // flight blocks termination, which makes the result set the true k
+        // closest rather than the first β that happened to reply.
+        if self.lookup_termination() {
             self.state = State::Finished;
             return PeersIterState::Finished;
         }
@@ -380,9 +371,8 @@ impl ClosestPeersIter {
             // right now. Report `WaitingAtCapacity` when the α slots are all
             // taken: `ClosestDisjointPeersIter` uses that to tell a path that
             // is merely full from one that has run out of candidates, and the
-            // query pool uses it to hold off on new queries. Stock
-            // `ClosestPeersIter::next` made the same distinction (it returned
-            // `WaitingAtCapacity` from inside the `Waiting` arm).
+            // query pool uses it to hold off on new queries. When the α slots
+            // are not full, report `Waiting(None)`.
             if at_capacity {
                 PeersIterState::WaitingAtCapacity
             } else {
@@ -390,23 +380,22 @@ impl ClosestPeersIter {
             }
         } else {
             // All available peers have been contacted and none is outstanding:
-            // go's `isStarvationTermination` (`query.go:391-393`).
+            // starvation termination.
             self.state = State::Finished;
             PeersIterState::Finished
         }
     }
 
-    /// go's `isLookupTermination` (`query.go:381-389`).
+    /// The β lookup-termination check.
     ///
-    /// `GetClosestNInStates(beta, PeerHeard, PeerWaiting, PeerQueried)` returns
-    /// the β closest peers that are not `PeerUnreachable`; the lookup is done
-    /// only when every one of them is `PeerQueried`. When fewer than β live
-    /// peers are known, all of them must have answered.
-    fn go_lookup_termination(&self) -> bool {
+    /// Among the β closest peers that are not `Failed` (unreachable), the
+    /// lookup is done only when every one has `Succeeded`. When fewer than β
+    /// live peers are known, all of them must have answered.
+    fn lookup_termination(&self) -> bool {
         let beta = self.config.beta.get();
         let mut live = 0usize;
         for peer in self.closest_peers.values() {
-            // go: `PeerUnreachable` — excluded from `GetClosestNInStates`.
+            // Unreachable (`Failed`) peers are excluded from the live set.
             if matches!(peer.state, PeerState::Failed) {
                 continue;
             }
@@ -435,40 +424,35 @@ impl ClosestPeersIter {
 
     /// Consumes the iterator, returning the closest peers.
     ///
-    /// Patched for go-libp2p parity. go's `lookupWithFollowupResult.peers` is
-    /// `GetClosestNInStates(k, PeerHeard, PeerWaiting, PeerQueried)`: every peer
-    /// the lookup *heard about* in a live state, whether or not it answered.
-    /// rust's stock version keeps only `Succeeded`, so a peer that was heard and
-    /// dialled but rejected the DHT protocol is dropped entirely — which is
-    /// exactly the peer `FindPeer` is looking for when the target sits behind
-    /// NAT and cannot speak the DHT protocol from that address.
+    /// The result contains every peer the lookup *heard about* in a live state,
+    /// whether or not it answered: `Succeeded`, `Waiting` or `NotContacted`
+    /// (heard). Only `Failed` peers are omitted. A peer that was heard and
+    /// dialled but rejected the DHT protocol is therefore still returned —
+    /// which is exactly the peer `FindPeer` is looking for when the target sits
+    /// behind NAT and cannot speak the DHT protocol from that address.
     ///
-    /// go has no *separate* per-peer deadline beyond the RPC read timeout:
-    /// `dhtReadMessageTimeout = 10 * time.Second`
-    /// (`internal/net/message_manager.go:28`). The handler enforces that same
-    /// deadline on the request and reports `QueryError`, which becomes
-    /// `Failed` here — go's `PeerUnreachable` (`query.go:428-450`), excluded
+    /// There is no *separate* per-peer deadline beyond the RPC read timeout.
+    /// The handler enforces that deadline on the request and reports
+    /// `QueryError`, which becomes `Failed` here (unreachable) and is excluded
     /// from this list.
-    ///
-    /// `Failed` is go's `PeerUnreachable` (dial error or RPC error).
     pub fn into_result(self) -> impl Iterator<Item = PeerId> {
         self.into_result_with_states().map(|(peer, _)| peer)
     }
 
     /// `into_result` with each peer's final state, for callers that must tell
-    /// go's `PeerQueried`/`PeerWaiting` from `PeerHeard` the way `FindPeer`
-    /// does (`routing.go:697-706`): only the first two count as "dialled during
-    /// the query". `PeerHeard` alone is not a find.
+    /// queried or waiting peers from merely heard peers the way `FindPeer`
+    /// does: only the first two count as "dialled during the query". Heard
+    /// alone is not a find.
     pub fn into_result_with_states(self) -> impl Iterator<Item = (PeerId, PeerStateOut)> {
         self.closest_peers
             .into_values()
             .filter_map(|peer| {
                 let state = match peer.state {
-                    // go: PeerQueried / PeerWaiting / PeerHeard.
+                    // Answered, in flight, or heard only.
                     PeerState::Succeeded => PeerStateOut::Succeeded,
                     PeerState::Waiting => PeerStateOut::Waiting,
                     PeerState::NotContacted => PeerStateOut::Heard,
-                    // go: PeerUnreachable.
+                    // Unreachable.
                     PeerState::Failed => return None,
                 };
                 Some((peer.key.into_preimage(), state))
@@ -478,17 +462,11 @@ impl ClosestPeersIter {
 
     /// Checks if the iterator is at capacity w.r.t. the permitted parallelism.
     ///
-    /// hit go's `alpha` bound in every state. rust's stock version allows
-    /// `max(num_results, parallelism)` — twenty concurrent requests with the
-    /// default K — while stalled, which is twice the parallelism and twice the
-    /// connections go ever has in flight:
-    ///
-    /// ```go
-    /// maxNumQueriesToSpawn := alpha - q.queryPeers.NumWaiting()
-    /// ```
-    ///
-    /// `query.go:311`. go never exceeds `alpha` at any point of the lookup, so
-    /// neither does this.
+    /// The number of in-flight requests never exceeds `alpha` in any state: a
+    /// new request is allowed only while `alpha - num_waiting` slots remain,
+    /// i.e. while `num_waiting < parallelism`. This bound holds while
+    /// `Stalled` as well as while `Iterating`, so the iterator never has more
+    /// concurrent requests in flight than `parallelism`.
     fn at_capacity(&self) -> bool {
         match self.state {
             State::Stalled | State::Iterating { .. } => {
@@ -541,10 +519,9 @@ enum State {
 
 /// A peer's final lookup state, as a caller observes it.
 ///
-/// Mirrors go's `qpeerset.PeerState` for the states that reach a result set:
-/// `PeerQueried` → `Succeeded`, `PeerWaiting` → `Waiting`, `PeerHeard` →
-/// `Heard`. `PeerUnreachable` never appears — `constructLookupResult` filters
-/// it out (`query.go:256`).
+/// Only live states reach a result set: `Succeeded` (answered), `Waiting`
+/// (in flight) and `Heard` (not yet contacted). `Failed` (unreachable) never
+/// appears; it is filtered out of the result set.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PeerStateOut {
     Heard,
@@ -561,29 +538,26 @@ struct Peer {
 
 /// The state of a single `Peer`.
 ///
-/// These are exactly go's four (`qpeerset/peerset.go:14-23`):
-///
-/// | go | here |
+/// | state | meaning |
 /// |---|---|
-/// | `PeerHeard` | `NotContacted` |
-/// | `PeerWaiting` | `Waiting` |
-/// | `PeerQueried` | `Succeeded` |
-/// | `PeerUnreachable` | `Failed` |
+/// | `NotContacted` | heard about, not yet contacted |
+/// | `Waiting` | request outstanding |
+/// | `Succeeded` | answered successfully |
+/// | `Failed` | dial error, RPC error, or read timeout |
 #[derive(Debug, Copy, Clone)]
 enum PeerState {
-    /// go's `PeerHeard`: heard about, not yet contacted.
+    /// Heard about, not yet contacted.
     ///
     /// This is the starting state for every peer.
     NotContacted,
 
-    /// go's `PeerWaiting`: a request is outstanding.
+    /// A request is outstanding.
     Waiting,
 
-    /// go's `PeerUnreachable`: dial error, RPC error, or read timeout.
+    /// Dial error, RPC error, or read timeout.
     ///
     /// Reached only from `on_failure`, which is what the handler's
-    /// `QueryError` produces — go's `queryPeer` error branch
-    /// (`query.go:428-450`).
+    /// `QueryError` produces.
     Failed,
 
     /// A successful result from the peer has been delivered.
@@ -681,10 +655,9 @@ mod tests {
                 0,
                 "Unexpected peers in progress in new iterator."
             );
-            // `into_result` keeps `NotContacted` peers: go's result set is
-            // `GetClosestNInStates(k, PeerHeard, PeerWaiting, PeerQueried)`
-            // (`query.go:256`), and `NotContacted` is `PeerHeard`. It is capped
-            // at the iterator's own `num_results`, not at the global K.
+            // `into_result` keeps `NotContacted` peers: a result set contains
+            // every live peer state (answered, in flight, or heard), and it is
+            // capped at the iterator's own `num_results`, not at the global K.
             let cap = iter.config.num_results.get();
             assert_eq!(
                 iter.into_result().count(),
@@ -739,12 +712,9 @@ mod tests {
                 let num_waiting = iter.num_waiting();
                 assert_eq!(num_waiting, expected.len());
 
-                // Check the bounded parallelism. go has no separate
-                // `WaitingAtCapacity` outcome: its `run` loop computes
-                // `alpha - NumWaiting()` and spawns whatever that allows
-                // (`query.go:311`), so "at capacity with nothing new to send"
-                // is just "wait". Both variants mean the same thing to the
-                // caller, and the query layer treats them identically.
+                // Check the bounded parallelism. Both outcomes under capacity
+                // mean the same thing to the caller ("at capacity with nothing
+                // new to send"), and the query layer treats them identically.
                 if iter.at_capacity() {
                     assert!(matches!(
                         iter.next(now),
@@ -777,13 +747,12 @@ mod tests {
             assert_eq!(iter.next(now), PeersIterState::Finished);
             assert_eq!(iter.state, State::Finished);
 
-            // go terminates a lookup by starvation or by `isLookupTermination`
-            // (`query.go:361-377`). Under β termination (`query.go:381-389`)
-            // only the β closest *live* peers must have answered; a farther
-            // peer can legitimately remain heard-but-unqueried, so the stock
+            // The lookup terminates by starvation or by β termination. Under β
+            // termination only the β closest *live* peers must have answered;
+            // a farther peer can legitimately remain heard-but-unqueried, so an
             // "every known peer was contacted" assertion does not hold. Under
-            // starvation (`query.go:391-393`) every live peer is `Succeeded`
-            // anyway, so this covers both terminations.
+            // starvation every live peer is `Succeeded` anyway, so this covers
+            // both terminations.
             let beta = iter.config.beta.get();
             let beta_closest_contacted = iter
                 .closest_peers
@@ -805,11 +774,10 @@ mod tests {
                 // less than the desired number of results, or there must
                 // have been failures.
                 assert!(num_known < num_results.get() || num_failures > 0);
-                // Whatever ended the lookup, it stopped on go's terms: the β
-                // closest live peers had all answered (lookup termination) or
-                // there was nothing left to query (starvation). Stock asserted
-                // "every known peer was contacted", which β termination
-                // deliberately does not require.
+                // Whatever ended the lookup, the β closest live peers had all
+                // answered (lookup termination) or there was nothing left to
+                // query (starvation). Checking "every known peer was contacted"
+                // would reject valid β termination.
                 assert!(
                     beta_closest_contacted,
                     "The β closest live peers have not all been contacted."
@@ -868,13 +836,12 @@ mod tests {
 
     /// Advancing the clock must not expire a peer.
     ///
-    /// go has no per-peer local deadline: the only one is
-    /// `dhtReadMessageTimeout = 10s` (`internal/net/message_manager.go:28`),
-    /// enforced by the request itself, and a peer becomes
-    /// `PeerUnreachable` only when `queryPeer` fails (`query.go:428-450`).
-    /// A local clock that expired peers here would drop a still-in-flight peer
-    /// out of the β window and free an α slot early, letting more than α
-    /// requests be outstanding — both impossible in go.
+    /// There is no per-peer local deadline: the only deadline is the 10 s RPC
+    /// read timeout enforced by the request itself, and a peer becomes
+    /// unreachable (`Failed`) only when the request fails. A local clock that
+    /// expired peers here would drop a still-in-flight peer out of the β
+    /// window and free an α slot early, letting more than α requests be
+    /// outstanding.
     #[test]
     fn clock_does_not_expire_a_peer() {
         fn prop(mut iter: ClosestPeersIter) -> bool {
@@ -906,8 +873,8 @@ mod tests {
                 "a clock advance must not change a peer's state: {state:?}"
             );
 
-            // Only the RPC failure path transitions it, to go's
-            // `PeerUnreachable`.
+            // Only the RPC failure path transitions it to unreachable
+            // (`Failed`).
             assert!(iter.on_failure(&peer));
             let state = iter
                 .closest_peers
@@ -943,18 +910,14 @@ mod tests {
         QuickCheck::new().tests(10).quickcheck(prop as fn(_))
     }
 
-    /// go never exceeds `alpha` in flight, in **any** state.
+    /// The iterator never exceeds `alpha` in flight, in **any** state.
     ///
-    /// ```go
-    /// maxNumQueriesToSpawn := alpha - q.queryPeers.NumWaiting()
-    /// ```
-    ///
-    /// (`query.go:311`). rust's stock iterator raises the bound to
-    /// `max(num_results, parallelism)` while `Stalled`, which is twice the
-    /// parallelism and twice the connections go ever has open. This test pins
-    /// the go bound.
+    /// A new request is allowed only while `alpha - num_waiting` slots remain,
+    /// i.e. while `num_waiting < parallelism`. Raising the bound to
+    /// `max(num_results, parallelism)` while `Stalled` would double the
+    /// in-flight requests. This test pins the α bound.
     #[test]
-    fn capacity_is_go_alpha_in_every_state() {
+    fn capacity_is_alpha_in_every_state() {
         fn prop(mut iter: ClosestPeersIter) {
             let parallelism = iter.config.parallelism.get();
             for state in [State::Stalled, State::Iterating { no_progress: 0 }] {

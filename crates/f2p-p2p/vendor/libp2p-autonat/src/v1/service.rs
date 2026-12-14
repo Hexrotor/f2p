@@ -1,25 +1,21 @@
-//! go's AutoNAT v1 service, ported from `p2p/host/autonat/svc.go`.
+//! AutoNAT v1 service handler.
 //!
-//! go installs `/libp2p/autonat/1.0.0` on the **main** host only when
-//! `libp2p.EnableNATService()` is set (`p2p/host/autonat/options.go:62-70`),
-//! and performs the dial-back from a **separate** swarm with a throwaway
-//! identity (`config/config.go:693-756`). This module is the handler half:
-//! the dial policy (`dialpolicy.go`), the rate limiter, and the response
-//! semantics. The separate swarm is supplied by the caller through
-//! [`Dialer`].
+//! The service registers `/libp2p/autonat/1.0.0` on the **main** host and
+//! performs each dial-back from a **separate** swarm with a throwaway
+//! identity. This module is the handler half: the dial policy, the rate
+//! limiter, and the response semantics. The separate swarm is supplied by
+//! the caller through [`Dialer`].
 //!
 //! Differences from the `request_response`-based [`super::Behaviour`] server:
 //!
-//! * the observed address is dialled **first** (`svc.go:149-151`), so a
-//!   mapping the peer's NAT created for this very connection can prove
-//!   reachability even when its advertised listen port is closed;
-//! * a failed dial waits for the whole `dialTimeout` before answering
-//!   (`svc.go:235-241`), which keeps the service from being used as a port
-//!   scanner;
+//! * the observed address is dialled **first**, so a mapping the peer's NAT
+//!   created for this very connection can prove reachability even when its
+//!   advertised listen port is closed;
+//! * a failed dial waits for the whole `dial_timeout` before answering,
+//!   which keeps the service from being used as a port scanner;
 //! * the rate limit is a fixed window reset wholesale every
-//!   `throttleResetPeriod + rand*jitter` (`svc.go:281-300`), not a sliding
-//!   window;
-//! * the dial-back connection is closed on success (`svc.go:244-246`).
+//!   `throttle_reset_period + random jitter`, not a sliding window;
+//! * the dial-back connection is closed on success.
 
 use std::{
     collections::HashMap,
@@ -37,28 +33,27 @@ use web_time::Instant;
 
 use super::proto::{self, structs::message as pb};
 
-/// go's `streamTimeout` (`svc.go:20`).
+/// Maximum duration of one inbound service stream, from request to response.
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// go's `maxMsgSize` (`svc.go:25`), excluding the varint length prefix.
+/// Maximum decoded protobuf message size, excluding the varint length prefix.
 pub const MAX_MSG_SIZE: usize = 4096;
 
-/// go's service-side defaults (`options.go:38-52`).
+/// Default service configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// `dialTimeout`: one dial-back attempt, including the wait before the
-    /// failure response is written.
+    /// One dial-back attempt, including the wait before the failure response
+    /// is written.
     pub dial_timeout: Duration,
-    /// `maxPeerAddresses`: addresses inspected per request.
+    /// Addresses inspected per request.
     pub max_peer_addresses: usize,
-    /// `throttleGlobalMax`: dial-backs per window across all peers; `0` is
-    /// unbounded (`options.go:122-127`, `svc.go:211`).
+    /// Dial-backs per window across all peers; `0` is unbounded.
     pub throttle_global_max: usize,
-    /// `throttlePeerMax`: dial-backs per window for one peer.
+    /// Dial-backs per window for one peer.
     pub throttle_peer_max: usize,
-    /// `throttleResetPeriod`: the whole counter map is cleared this often.
+    /// The whole counter map is cleared this often.
     pub throttle_reset_period: Duration,
-    /// `throttleResetJitter`: added to the period, uniform in `[0, jitter)`.
+    /// Added to the reset period, uniform in `[0, jitter)`.
     pub throttle_reset_jitter: Duration,
 }
 
@@ -75,17 +70,15 @@ impl Default for Config {
     }
 }
 
-/// The dial-back network, i.e. go's `network.Network` handed to
-/// `EnableService(dialer)` (`options.go:56-70`).
+/// The dial-back network used by the service.
 ///
 /// The implementation must use a peerstore and connection set that are
-/// **not** the main host's: go refuses a dialer that shares either
-/// (`options.go:64-66`), because the service terminates its connection after
+/// **not** the main host's: sharing either would let the dial-back interfere
+/// with the host's own state, and the service terminates its connection after
 /// reporting success.
 pub trait Dialer: Send + Sync {
-    /// Dial `peer` at `addrs` within `timeout`, returning the address the
-    /// connection was established on (`conn.RemoteMultiaddr()`). `None` is
-    /// go's error return from `DialPeer`.
+    /// Dial `peer` at `addrs` within `timeout`, returning the remote address
+    /// the connection was established on. `None` signals dial failure.
     fn dial_back(
         &self,
         peer: PeerId,
@@ -143,12 +136,10 @@ impl Answer {
     }
 }
 
-/// go's `handleStream` (`svc.go:53-106`), minus the protobuf framing.
+/// Handles one inbound AutoNAT stream, excluding the protobuf framing.
 ///
-/// `peer` is `s.Conn().RemotePeer()`; `observed` is
-/// `s.Conn().RemoteMultiaddr()`; `local_addrs` is the main host's
-/// `Addrs()`, which go reads through `dialPolicy.host.Addrs()`
-/// (`dialpolicy.go:33`, `:42`).
+/// `peer` is the remote peer of the connection, `observed` is its remote
+/// multiaddr, and `local_addrs` is the main host's advertised address list.
 pub async fn handle_stream<D: Dialer, S>(
     service: &Service<D>,
     peer: PeerId,
@@ -162,18 +153,15 @@ pub async fn handle_stream<D: Dialer, S>(
         stream,
         prost_codec::Codec::<proto::Message>::new(MAX_MSG_SIZE),
     );
-    // `s.SetDeadline(time.Now().Add(streamTimeout))` (`svc.go:67`).
+    // Enforce a single deadline for the request read and response write.
     let deadline = Instant::now() + STREAM_TIMEOUT;
 
     let Some(Ok(req)) = read_message(&mut framed, deadline).await else {
         return;
     };
-    // `if t != pb.Message_DIAL { s.Reset() }` (`svc.go:86-91`).
-    //
-    // go reads it through `req.GetType()` (`autonat.pb.go:184-189`), whose
-    // `Type` field is proto2 `optional` with a default of `Message_DIAL`:
+    // The proto2 `Type` field is `optional` with a default of `Message_DIAL`:
     // a message that omits the field is a dial request, not a non-dial one.
-    // Comparing the raw `Option` against `Some(Dial)` would reset exactly
+    // Comparing the raw `Option` against `Some(Dial)` would reject exactly
     // those peers.
     let is_dial = match req.r#type {
         None => true,
@@ -185,7 +173,7 @@ pub async fn handle_stream<D: Dialer, S>(
 
     let answer = service.answer(peer, observed, local_addrs, &req).await;
     let _ = write_message(&mut framed, answer.into_proto(), deadline).await;
-    // `defer s.Close()` (`svc.go:68`).
+    // Close the stream after the response.
     let _ = SinkExt::close(&mut framed).await;
 }
 
@@ -206,8 +194,7 @@ impl<D: Dialer> Service<D> {
         }
     }
 
-    /// go's `Enable` (`svc.go:250-262`): restarts the reset loop, keeping the
-    /// counter map.
+    /// Restarts the throttle reset schedule, keeping the counter map.
     pub fn enable(&self, now: Instant) {
         self.throttle
             .lock()
@@ -215,8 +202,7 @@ impl<D: Dialer> Service<D> {
             .enable(now);
     }
 
-    /// go's `Disable` (`svc.go:264-274`): stops the reset loop, keeping the
-    /// counter map.
+    /// Stops the throttle reset schedule, keeping the counter map.
     pub fn disable(&self) {
         self.throttle
             .lock()
@@ -224,7 +210,8 @@ impl<D: Dialer> Service<D> {
             .disable();
     }
 
-    /// go's `handleStream` → `handleDial` → `doDial` (`svc.go:108-247`).
+    /// Validates a dial request, enforces the rate limit, and performs the
+    /// dial-back.
     async fn answer(
         &self,
         peer: PeerId,
@@ -232,8 +219,8 @@ impl<D: Dialer> Service<D> {
         local_addrs: &[Multiaddr],
         req: &proto::Message,
     ) -> Answer {
-        // `mpi := req.GetDial().GetPeer()`; a nil or id-less PeerInfo is
-        // `missing peer info` (`svc.go:109-111`).
+        // A missing dial message or peer info is rejected with
+        // `missing peer info`.
         let Some(dial) = req.dial.as_ref() else {
             return Answer::Err(bad_request("missing peer info"));
         };
@@ -257,7 +244,7 @@ impl<D: Dialer> Service<D> {
             Err(e) => return Answer::Err(e),
         };
 
-        // `doDial`'s rate limit (`svc.go:207-221`).
+        // Enforce the per-peer and global rate limits before dialing.
         if !self.throttle.lock().unwrap_or_else(|e| e.into_inner()).check_and_record(
             peer,
             &self.config,
@@ -270,9 +257,9 @@ impl<D: Dialer> Service<D> {
         match self.dialer.dial_back(peer, addrs, self.config.dial_timeout).await {
             Some(addr) => Answer::Ok(addr),
             None => {
-                // "wait for the context to timeout to avoid leaking timing
-                // information; this renders the service ineffective as a port
-                // scanner" (`svc.go:238-240`).
+                // Wait out the rest of the dial timeout so a failed dial always
+                // takes the same time, hiding timing information and preventing
+                // the service from being used as a port scanner.
                 let elapsed = ctx_start.elapsed();
                 if elapsed < self.config.dial_timeout {
                     futures_timer::Delay::new(self.config.dial_timeout - elapsed).await;
@@ -286,8 +273,7 @@ impl<D: Dialer> Service<D> {
     }
 }
 
-/// go's `handleDial` validation and address list construction
-/// (`svc.go:108-205`), without the dial itself.
+/// Validates a dial request and builds the address list, without dialing.
 pub fn prepare_dial(
     peer: PeerId,
     observed: &Multiaddr,
@@ -302,7 +288,7 @@ pub fn prepare_dial(
             return Err(bad_request("peer id mismatch"));
         }
     }
-    // `dialPolicy.skipDial(obsaddr)` (`svc.go:131-137`).
+    // Apply the dial policy to the observed address.
     if skip_dial(observed, local_addrs) {
         return Err(refused(
             "refusing to dial peer with blocked observed address",
@@ -320,14 +306,14 @@ pub fn prepare_dial(
             text: "expected an IP address",
         });
     }
-    // `addrs = append(addrs, obsaddr)` (`svc.go:149-151`).
+    // The observed address is tried first.
     let mut addrs = vec![observed.clone()];
     for addr in requested {
         let Some(first) = addr.iter().next() else {
             continue;
         };
         // Replace the requested IP with the observed one so only the
-        // transports/ports are kept (`svc.go:160-174`).
+        // transports and ports are kept.
         let addr = if first == host_ip {
             addr.clone()
         } else {
@@ -354,8 +340,9 @@ pub fn prepare_dial(
     Ok(addrs)
 }
 
-/// go's `dialPolicy.skipDial` (`dialpolicy.go:21-53`) with
-/// `allowSelfDials = false`, the value every production configuration has.
+/// Dial policy for a single address: refuse circuit addresses, non-public
+/// addresses, and addresses whose IP matches one of the local addresses.
+/// Self-dials are never allowed.
 pub fn skip_dial(addr: &Multiaddr, local_addrs: &[Multiaddr]) -> bool {
     if addr.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
         return true;
@@ -369,10 +356,10 @@ pub fn skip_dial(addr: &Multiaddr, local_addrs: &[Multiaddr]) -> bool {
     local_addrs.iter().any(|local| to_ip(local) == Some(ip))
 }
 
-/// go's `manet.IsPublicAddr` (`go-multiaddr/net/private.go:116-167`).
+/// Whether a multiaddr is considered publicly reachable.
 ///
-/// go's callback returns `false` for every component it inspects, so only the
-/// **first** address component decides — except `/ip6zone`, which is skipped.
+/// Only the **first** address component decides, except `/ip6zone`, which is
+/// skipped; any other component is treated as non-public.
 pub fn is_public_addr(addr: &Multiaddr) -> bool {
     for p in addr.iter() {
         match p {
@@ -383,8 +370,8 @@ pub fn is_public_addr(addr: &Multiaddr) -> bool {
                     || in_net6(&ip, &NAT64);
             }
             Protocol::Dns(s) | Protocol::Dns4(s) | Protocol::Dns6(s) | Protocol::Dnsaddr(s) => {
-                // go's `isSubdomain` is case-sensitive: the raw component
-                // value is compared (`private.go:66-76`, `:172-175`).
+                // The subdomain test is case-sensitive: the raw component
+                // value is compared without normalization.
                 let name = s.as_ref();
                 if is_subdomain(name, ".localhost") {
                     return false;
@@ -405,8 +392,8 @@ pub fn is_public_addr(addr: &Multiaddr) -> bool {
     false
 }
 
-/// go's `manet.ToIP` (`convert.go:138-152`): the first IP component, but only
-/// while every preceding component is `/ip6zone`.
+/// Returns the first IP component, but only while every preceding component
+/// is `/ip6zone`.
 pub fn to_ip(addr: &Multiaddr) -> Option<std::net::IpAddr> {
     for p in addr.iter() {
         match p {
@@ -485,16 +472,14 @@ fn in_net6(ip: &Ipv6Addr, nets: &[(&Ipv6Addr, u8)]) -> bool {
     })
 }
 
-/// go's rate limiter (`svc.go:37-40`, `:207-221`, `:281-300`).
+/// Fixed-window rate limiter for dial-back requests.
 #[derive(Debug)]
 pub struct Throttle {
     reqs: HashMap<PeerId, usize>,
     global: usize,
-    /// `None` while the service is disabled. go's reset loop is a goroutine
-    /// that `Enable` starts and `Disable` stops (`svc.go:250-274`,
-    /// `:281-300`), so the counters **freeze** across a disabled period and a
-    /// re-enable arms a fresh full period — they are not cleared by wall
-    /// clock.
+    /// `None` while the service is disabled. While disabled the counters
+    /// **freeze**: time passing does not clear them, and re-enabling arms a
+    /// fresh full period.
     window_end: Option<Instant>,
     period: Duration,
     jitter: Duration,
@@ -505,34 +490,33 @@ impl Throttle {
         Self {
             reqs: HashMap::new(),
             global: 0,
-            // go arms the first timer with the plain period; jitter applies
-            // only to subsequent windows (`svc.go:284-295`), and the service
-            // is enabled at construction (`autonat.go:98`).
+            // The first timer uses the plain period; jitter applies only to
+            // subsequent windows, and the service is enabled at construction.
             window_end: Some(Instant::now() + config.throttle_reset_period),
             period: config.throttle_reset_period,
             jitter: config.throttle_reset_jitter,
         }
     }
 
-    /// go's `Enable` (`svc.go:250-262`): `background` starts a new timer at
-    /// `now + throttleResetPeriod`, leaving the counter map untouched.
+    /// Starts a new timer at `now + throttle_reset_period`, leaving the
+    /// counter map untouched.
     pub fn enable(&mut self, now: Instant) {
         self.window_end = Some(now + self.period);
     }
 
-    /// go's `Disable` (`svc.go:264-274`): the background goroutine exits, so
-    /// nothing resets the counters until the next `Enable`.
+    /// Stops the reset timer, so nothing resets the counters until the next
+    /// enable.
     pub fn disable(&mut self) {
         self.window_end = None;
     }
 
-    /// `true` when the request may be served. Rolling the window lazily is
-    /// observationally identical to go's reset loop **while enabled**.
+    /// Returns `true` when the request may be served. Rolling the window
+    /// lazily is observationally identical to a background reset timer while
+    /// enabled.
     pub fn check_and_record(&mut self, peer: PeerId, config: &Config, now: Instant) -> bool {
-        // go's background goroutine (`svc.go:284-300`): the first timer is
-        // armed with the plain period, and each fire re-arms at
-        // `fire + period + int64(rand.Float32()*jitter)`. Advancing the
-        // boundary chain reproduces that schedule without a task.
+        // The first timer is armed with the plain period, and each expiry
+        // re-arms at `fire + period + uniform_jitter(< jitter)`. Advancing the
+        // boundary chain reproduces that schedule without a background task.
         if let Some(mut end) = self.window_end {
             while now >= end {
                 self.reqs.clear();
@@ -612,8 +596,8 @@ mod tests {
     }
 
     #[test]
-    fn is_public_addr_matches_go() {
-        // `private.go:12-30` and `:34-49`.
+    fn is_public_addr_matches_expected() {
+        // Private and unroutable address ranges.
         let cases: &[(&str, bool)] = &[
             ("/ip4/127.0.0.1/tcp/1", false),
             ("/ip4/10.1.2.3/tcp/1", false),
@@ -627,10 +611,10 @@ mod tests {
             ("/ip4/224.0.0.1/tcp/1", false),
             ("/ip4/1.1.1.1/tcp/1", true),
             ("/ip4/8.8.8.8/tcp/1", true),
-            // 192.0.0.9 and 192.0.0.10 are the two routable addresses in
-            // 192.0.0.0/24, but `IsPublicAddr` only consults UNROUTABLE4's
-            // 192.0.0.0/26, which excludes them from nothing: /26 covers
-            // .0-.63, so these *are* covered. go therefore reports false.
+            // 192.0.0.9 and 192.0.0.10 are the two globally reachable
+            // addresses in 192.0.0.0/24, but public-address classification
+            // only consults UNROUTABLE4's 192.0.0.0/26: /26 covers .0-.63,
+            // so these are treated as unroutable and report false.
             ("/ip4/192.0.0.9/tcp/1", false),
             ("/ip6/::1/tcp/1", false),
             ("/ip6/fc00::1/tcp/1", false),
@@ -650,10 +634,9 @@ mod tests {
     }
 
     #[test]
-    fn skip_dial_matches_go_dial_policy() {
-        // Private and circuit addresses are refused (`dialpolicy.go:22-25`,
-        // `:32-35`); a public address equal to one of our own is refused too
-        // (`:41-50`).
+    fn skip_dial_matches_expected_policy() {
+        // Private and circuit addresses are refused; a public address whose
+        // IP matches one of our own is refused too.
         let local = vec![addr("/ip4/203.0.113.7/tcp/4001")];
         assert!(skip_dial(&addr("/ip4/10.0.0.1/tcp/1"), &local));
         assert!(skip_dial(&addr("/ip4/1.1.1.1/tcp/1/p2p-circuit"), &local));
@@ -670,13 +653,13 @@ mod tests {
             // Same IP, different port: kept.
             addr("/ip4/1.1.1.1/tcp/6000"),
             // Different IP: rewritten onto the observed IP, then kept, because
-            // `skipDial` only sees the rewritten address (`svc.go:160-181`).
+            // the dial policy only sees the rewritten address.
             addr("/ip4/2.2.2.2/tcp/7000"),
             // Duplicate of the observed address.
             addr("/ip4/1.1.1.1/tcp/5000"),
             // A private IP is rewritten too, so it becomes dialable as well.
             addr("/ip4/10.0.0.1/tcp/8000"),
-            // Circuit addresses are skipped after rewriting (`dialpolicy.go:22-26`).
+            // Circuit addresses are skipped after rewriting.
             addr("/ip4/1.1.1.1/tcp/9000/p2p-circuit"),
         ];
         let local: Vec<Multiaddr> = Vec::new();
@@ -698,7 +681,7 @@ mod tests {
         let observed = addr("/ip4/1.1.1.1/tcp/5000");
         let local: Vec<Multiaddr> = Vec::new();
 
-        // A mismatched peer id is `E_BAD_REQUEST` (`svc.go:113-123`).
+        // A mismatched peer id returns `E_BAD_REQUEST`.
         let other = random_peer();
         let err = prepare_dial(
             peer,
@@ -711,7 +694,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, pb::ResponseStatus::EBadRequest);
 
-        // A private observed address is `E_DIAL_REFUSED` (`svc.go:131-137`).
+        // A private observed address returns `E_DIAL_REFUSED`.
         let err = prepare_dial(
             peer,
             &addr("/ip4/10.0.0.1/tcp/5000"),
@@ -726,7 +709,7 @@ mod tests {
 
     #[test]
     fn throttle_is_a_fixed_window() {
-        // Period 60 s, jitter 0, global 5, per-peer 3 (`options.go:38-52`).
+        // Period 60 s, jitter 0, global 5, per-peer 3.
         let config = Config {
             throttle_global_max: 5,
             throttle_peer_max: 3,
@@ -741,24 +724,22 @@ mod tests {
         for i in 0..3 {
             assert!(throttle.check_and_record(a, &config, start), "a #{i}");
         }
-        // The fourth request for the same peer is refused (`svc.go:208-218`).
+        // The fourth request for the same peer is refused.
         assert!(!throttle.check_and_record(a, &config, start));
         assert!(throttle.check_and_record(b, &config, start));
         assert!(throttle.check_and_record(b, &config, start));
         // Global budget of 5 is now exhausted.
         assert!(!throttle.check_and_record(b, &config, start));
-        // The next window starts clean; go clears the whole map
-        // (`svc.go:289-293`).
+        // The next window starts clean because the whole map is cleared.
         let next = start + Duration::from_secs(60);
         assert!(throttle.check_and_record(a, &config, next));
     }
 
     #[test]
     fn throttle_freezes_while_the_service_is_disabled() {
-        // go's reset loop is a goroutine that `Disable` stops and `Enable`
-        // restarts (`svc.go:250-300`): the counter map survives the toggle, so
-        // a request recorded before the disable still counts after a re-enable
-        // arms a fresh period.
+        // The reset timer stops on disable and restarts on enable: the
+        // counter map survives the toggle, so a request recorded before the
+        // disable still counts after a re-enable arms a fresh period.
         let config = Config {
             throttle_global_max: 0,
             throttle_peer_max: 3,
@@ -773,7 +754,7 @@ mod tests {
         assert!(throttle.check_and_record(a, &config, start));
         assert!(throttle.check_and_record(a, &config, start));
 
-        // `Disable`: the loop is gone, so wall-clock time passing clears
+        // Disable: the timer is gone, so wall-clock time passing clears
         // nothing.
         throttle.disable();
         let later = start + Duration::from_secs(3600);

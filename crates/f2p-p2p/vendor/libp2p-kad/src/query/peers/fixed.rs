@@ -157,7 +157,7 @@ impl FixedPeersIter {
         }
     }
 
-    /// Peers that answered successfully (go's `PeerQueried`).
+    /// Peers that answered successfully.
     pub(crate) fn succeeded_iter(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.peers.iter().filter_map(|(p, s)| match s {
             PeerState::Succeeded => Some(*p),

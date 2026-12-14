@@ -181,14 +181,13 @@ mod tests {
 
     impl Arbitrary for Record {
         fn arbitrary(g: &mut Gen) -> Record {
-            // go's default namespaced validator only accepts `/pk` and
-            // `/ipns` (`go-libp2p-record@v0.3.1/validator.go:53-60`); a
-            // PUT_VALUE for a bare multihash is rejected with
-            // `ErrInvalidRecordType`, exactly as this crate's
-            // `records::validators::validate` does. Tests that move records
-            // over the wire (`behaviour::test::put_record`) therefore need a
-            // record go would actually accept. A `/pk/<peer id>` key carrying
-            // that peer's protobuf public key is the canonical one.
+            // The default namespaced validator only accepts `/pk` and
+            // `/ipns`; a PUT_VALUE for a bare multihash is rejected with
+            // `ErrInvalidRecordType`, as `records::validators::validate`
+            // does. Tests that move records over the wire
+            // (`behaviour::test::put_record`) therefore need a record the
+            // validator accepts. A `/pk/<peer id>` key carrying that peer's
+            // protobuf public key is the canonical one.
             let kp = libp2p_identity::Keypair::generate_ed25519();
             let pk = kp.public();
             let id = PeerId::from_public_key(&pk);

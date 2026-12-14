@@ -292,7 +292,7 @@ impl ClosestDisjointPeersIter {
         self.iters.iter().all(|i| i.is_finished())
     }
 
-    /// Peers that answered successfully (go's `PeerQueried`).
+    /// Peers that answered successfully.
     pub(crate) fn succeeded_iter(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.iters.iter().flat_map(|i| i.succeeded().copied())
     }
@@ -584,10 +584,9 @@ mod tests {
             ClosestPeersIterConfig {
                 parallelism: Parallelism::arbitrary(g).0,
                 num_results: NumResults::arbitrary(g).0,
-                // go's `DefaultResiliency = 3` (`go-libp2p-kad-dht
-                // query.go:36`); the disjoint iterator is only used inside
-                // S-Kademlia paths, which go does not have, so any positive β
-                // keeps the config valid.
+                // The default resiliency parameter is 3. The disjoint iterator
+                // is only used for S-Kademlia paths, so any positive β keeps
+                // the config valid.
                 beta: NonZeroUsize::new(g.random_range(1..5)).unwrap(),
                 peer_timeout: Duration::from_secs(1),
             }

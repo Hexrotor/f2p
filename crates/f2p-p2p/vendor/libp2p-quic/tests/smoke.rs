@@ -261,7 +261,7 @@ async fn tcp_and_quic() {
     assert_eq!(b_connected, a_peer_id);
 }
 
-// Note: This test should likely be ported to the muxer compliance test suite.
+// Note: This test should likely move to the muxer compliance test suite.
 #[cfg(feature = "tokio")]
 #[test]
 fn concurrent_connections_and_streams_tokio() {

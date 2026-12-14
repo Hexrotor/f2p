@@ -329,11 +329,10 @@ mod tests {
 
     #[test]
     fn protobuf_roundtrip() {
-        // from go implementation of identify,
-        // see https://github.com/libp2p/go-libp2p/blob/2209ae05976df6a1cc2631c961f57549d109008c/p2p/protocol/identify/pb/identify.pb.go#L133
-        // signedPeerRecord field is a dummy one that can't be properly parsed into SignedEnvelope,
-        // but the wire format doesn't care.
-        let go_protobuf: [u8; 375] = [
+        // Wire-format fixture for an identify message. The signedPeerRecord
+        // field is a dummy value that cannot be parsed into a SignedEnvelope,
+        // but the wire format does not care.
+        let reference_protobuf: [u8; 375] = [
             0x0a, 0x27, 0x70, 0x32, 0x70, 0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x63, 0x6f, 0x6c,
             0x2f, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x66, 0x79, 0x2f, 0x70, 0x62, 0x2f, 0x69,
             0x64, 0x65, 0x6e, 0x74, 0x69, 0x66, 0x79, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x12,
@@ -362,11 +361,12 @@ mod tests {
             0x2f, 0x70, 0x32, 0x70, 0x2f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x63, 0x6f, 0x6c, 0x2f,
             0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x66, 0x79, 0x2f, 0x70, 0x62,
         ];
-        let mut message = proto::Identify::decode(&go_protobuf[..]).expect("decode to succeed");
+        let mut message = proto::Identify::decode(&reference_protobuf[..]).expect("decode to succeed");
 
-        // The actual bytes they put in is "github.com/libp2p/go-libp2p/p2p/protocol/identify/pb".
-        // Starting with Z4 means it is zig-zag-encoded 4-byte varint of string, appended by
-        // protobuf.
+        // The field contains the fixture's protobuf package path string. The
+        // leading `Z4` is the ZigZag-encoded 4-byte varint length marker of
+        // the string, followed by the raw protobuf path bytes (asserted
+        // below).
         assert_eq!(
             String::from_utf8(
                 message

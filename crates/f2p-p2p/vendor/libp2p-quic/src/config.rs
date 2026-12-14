@@ -25,9 +25,9 @@ use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 
-/// Reports transport bytes as `(tx, rx)` deltas, e.g. for the wrapper's
-/// node-scoped bandwidth totals. One sink is shared by all connections of a
-/// node; `None` disables counting.
+/// Reports transport bytes as `(tx, rx)` deltas, e.g. for node-scoped
+/// bandwidth totals. One sink is shared by all connections of a node; `None`
+/// disables counting.
 pub type TrafficSink = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// Config for the transport.

@@ -22,10 +22,10 @@ pub struct DhtConfig {
     /// How often the `fixLowPeers` routine runs. Default 2 minutes; this is a
     /// local maintenance cadence and does not change the wire protocol.
     pub fix_low_peers_interval: Duration,
-    /// Extension: cap the per-refresh CPL walk at `0..=N`. `0` means no cap;
-    /// `N > 0` refreshes only the buckets up to that common prefix length.
-    /// `queryForSelf` still runs, so the node stays findable; only far-bucket
-    /// maintenance slows down. Wire-neutral.
+    /// Extension: cap the per-refresh CPL walk at `0..=N`, where CPL 0 is the
+    /// farthest bucket. `0` means no cap; `N > 0` walks only CPLs `0..=N` on
+    /// every pass. `queryForSelf` still runs, so the node stays findable;
+    /// buckets beyond N are not walked. Wire-neutral.
     pub refresh_cpl_limit: usize,
     /// Whether the DHT is pinned to server mode. When false the DHT starts as
     /// a client and follows AutoNAT reachability (auto mode).

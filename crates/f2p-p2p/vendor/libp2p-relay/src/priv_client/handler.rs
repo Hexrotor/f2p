@@ -95,9 +95,8 @@ pub enum Event {
     ///
     /// `dst_peer_id` is the peer at the far end of the circuit, which is how
     /// the recipient pairs this limit with the connection the transport is
-    /// about to hand to the swarm. go sets `Stat().Limited` on the circuit
-    /// before the connection exists (`circuitv2/client/dial.go:183-189`), so
-    /// it never needs this.
+    /// about to hand to the swarm. The limit cannot be attached to the
+    /// connection earlier because the connection does not exist yet.
     OutboundCircuitEstablished {
         dst_peer_id: PeerId,
         limit: Option<protocol::Limit>,

@@ -1,7 +1,6 @@
-//! go-yamux's idle keep-alive (`EnableKeepAlive`, default 30 s) sends a PING
-//! control frame and closes the connection when the PONG is late
-//! (`session.go:445-471`, `:730-734`). These tests pin the two halves: a PING
-//! is emitted on an idle connection, and a missing PONG closes it.
+//! The idle keep-alive (default 30 s) sends a PING control frame and closes
+//! the connection when the PONG is late. These tests pin the two halves: a
+//! PING is emitted on an idle connection, and a missing PONG closes it.
 
 use std::{
     io,

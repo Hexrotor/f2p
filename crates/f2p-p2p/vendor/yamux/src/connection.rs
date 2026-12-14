@@ -305,8 +305,8 @@ struct Active<T> {
 
     rtt: rtt::Rtt,
 
-    /// go-yamux's idle keep-alive (`EnableKeepAlive`): a PING control frame
-    /// after `interval` without received data, closed when the PONG is late.
+    /// Idle keep-alive: a PING control frame after `interval` without received
+    /// data, with the connection closed if the PONG is late.
     keep_alive: Option<KeepAlive>,
 
     /// A stream's `max_stream_receive_window` can grow beyond [`DEFAULT_CREDIT`], see
@@ -316,9 +316,8 @@ struct Active<T> {
     accumulated_max_stream_windows: Arc<Mutex<usize>>,
 }
 
-/// go-yamux's keep-alive state (`session.go:445-471`): the timer is reset on
-/// every received frame, and a PING is sent only when the connection stayed
-/// idle for the whole interval.
+/// Keep-alive state: the timer is reset on every received frame, and a PING
+/// is sent only when the connection stayed idle for the whole interval.
 struct KeepAlive {
     interval: Duration,
     timeout: Duration,
@@ -429,10 +428,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
             }
 
             if self.socket.poll_ready_unpin(cx).is_ready() {
-                // go-yamux's idle keep-alive: a PING control frame whenever
-                // the connection stayed idle for the whole interval. The RTT
-                // ping below only fires on an actively polled connection, so
-                // it cannot serve this purpose.
+                // Idle keep-alive: a PING control frame whenever the
+                // connection stayed idle for the whole interval. The RTT ping
+                // below only fires on an actively polled connection, so it
+                // cannot serve this purpose.
                 if let Some(keep_alive) = self.keep_alive.as_mut() {
                     if Pin::new(&mut keep_alive.delay).poll(cx).is_ready() {
                         // The next wake-up is the PONG deadline; the regular
@@ -512,8 +511,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Active<T> {
                         let action = self.on_frame(frame?)?;
                         if let Some(keep_alive) = self.keep_alive.as_mut() {
                             if !self.rtt.awaiting_pong() {
-                                // go's `extendKeepalive` (`session.go:730-734`):
-                                // any received data postpones the next keep-alive.
+                                // Any received data postpones the next
+                                // keep-alive.
                                 keep_alive.delay.reset(keep_alive.interval);
                             }
                         }

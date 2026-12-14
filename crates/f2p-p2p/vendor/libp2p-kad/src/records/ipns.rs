@@ -1,32 +1,28 @@
-//! go's default `/ipns` record validator, ported from `boxo@v0.43.0/ipns`.
+//! The default `/ipns` record validator.
 //!
-//! go wires `ipns.Validator{KeyBook: h.Peerstore()}` into the DHT's default
-//! namespace validators (`internal/config/config.go:128-140`). Its `Validate`
-//! parses the routing key into a name, unmarshals the protobuf record, gets
-//! the public key (embedded in the record, or extracted from the name), and
-//! runs `Validate` (`ipns/validation.go:171-189`).
+//! Validation parses the routing key into a name, unmarshals the protobuf
+//! record, obtains the public key (embedded in the record, or extracted from
+//! the name), and verifies the record against it.
 //!
-//! The wrapper has no peerstore-backed key book, which is what `KeyBook` is
-//! for: it supplies the public key when the record does not embed one. That is
-//! exactly the ed25519 case, and there the key is inlined in the IPNS name
-//! itself, so `ExtractPublicKey` (`ipns/record.go:710-729`) never needs the
-//! key book. Keys that are *not* inlined (RSA, ECDSA) require the book, and
-//! without one go itself returns `ErrPublicKeyNotFound`; this port does the
-//! same.
+//! There is no peerstore-backed key book to supply a public key when the
+//! record does not embed one. Ed25519 is the case that matters for IPNS: its
+//! key is inlined in the IPNS name itself, so extraction from the name
+//! succeeds without a key book. Keys that are *not* inlined (RSA, ECDSA)
+//! require the key book; without one, extraction fails as a missing public
+//! key.
 //!
-//! Verification order follows `ipns/validation.go:33-83` exactly: size, then
-//! SignatureV2, then Data, then the signature over `ipns-signature:||Data`,
-//! then (only when a V1 field is present) the protobuf/CBOR cross-check, then
-//! EOL, then the TTL sign.
+//! Verification order is: size, then SignatureV2, then Data, then the
+//! signature over `ipns-signature:||Data`, then (only when a V1 field is
+//! present) the protobuf/CBOR cross-check, then EOL, then the TTL sign.
 
 use libp2p_identity::PeerId;
 
 use super::dag_cbor;
 
-/// go's `MaxRecordSize = 10 << (10 * 1)` (`ipns/errors.go:10`), i.e. 10 KiB.
+/// Maximum record size, 10 KiB.
 pub(crate) const MAX_RECORD_SIZE: usize = 10 << (10 * 1);
 
-/// The protobuf fields of `IpnsRecord` (`ipns/pb/record.proto:8-24`).
+/// The protobuf fields of an IPNS record.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct IpnsRecord {
     pub value: Option<Vec<u8>>,
@@ -41,9 +37,9 @@ pub(crate) struct IpnsRecord {
 }
 
 impl IpnsRecord {
-    /// go's `proto.Size(rec.pb)`: the encoded length, which for proto3 is the
-    /// length of the numbers plus their tags. Computing it as `len(encode())`
-    /// is equivalent and avoids a second walk.
+    /// The encoded length: for proto3 that is the length of the numbers plus
+    /// their tags. Computing it as `len(encode())` is equivalent and avoids a
+    /// second walk.
     fn size_bytes(&self) -> usize {
         self.encode().len()
     }
@@ -148,17 +144,17 @@ fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     None
 }
 
-/// The five CBOR field names of an IPNS record (`ipns/record.go:378-384`).
+/// The five CBOR field names of an IPNS record.
 const KEY_VALIDITY: &[u8] = b"Validity";
 const KEY_VALIDITY_TYPE: &[u8] = b"ValidityType";
 const KEY_VALUE: &[u8] = b"Value";
 const KEY_SEQUENCE: &[u8] = b"Sequence";
 const KEY_TTL: &[u8] = b"TTL";
 
-/// go's `ErrInvalidName` (`ipns/errors.go:45`).
+/// Error message for an invalid IPNS name.
 pub(crate) const ERR_INVALID_NAME: &str = "name is invalid";
 
-/// go's `NameFromRoutingKey` (`ipns/name.go:45-56`): `/ipns/<peer-id-bytes>`.
+/// Extracts the peer name from a `/ipns/<peer-id-bytes>` routing key.
 pub(crate) fn name_from_routing_key(key: &[u8]) -> Result<PeerId, String> {
     let rest = key
         .strip_prefix(b"/ipns/".as_slice())
@@ -166,13 +162,12 @@ pub(crate) fn name_from_routing_key(key: &[u8]) -> Result<PeerId, String> {
     PeerId::from_bytes(rest).map_err(|e| format!("{ERR_INVALID_NAME}: {e}"))
 }
 
-/// Parses the record and verifies it against `name`, go's
-/// `Validator.Validate` (`ipns/validation.go:171-189`).
+/// Parses the record and verifies it against the name in `key`.
 pub(crate) fn validate(key: &[u8], value: &[u8]) -> Result<(), String> {
     let name = name_from_routing_key(key)?;
     let rec = unmarshal_record(value)?;
-    // go's `UnmarshalRecord` requires the CBOR field before anything else
-    // (`ipns/record.go:216-219`).
+    // The record must contain the CBOR data field before anything else is
+    // checked.
     let data = rec
         .data
         .as_ref()
@@ -180,8 +175,7 @@ pub(crate) fn validate(key: &[u8], value: &[u8]) -> Result<(), String> {
         .ok_or("record is missing the dag-cbor data field")?;
     let node = dag_cbor::decode(data)?;
 
-    // go's `ExtractPublicKey` (`ipns/record.go:710-729`): the embedded key
-    // wins; otherwise the name must inline it.
+    // The embedded public key wins; otherwise the name must inline one.
     let pk = match rec.pub_key.as_ref().filter(|k| !k.is_empty()) {
         Some(raw) => {
             let pk = libp2p_identity::PublicKey::try_decode_protobuf(raw)
@@ -197,18 +191,17 @@ pub(crate) fn validate(key: &[u8], value: &[u8]) -> Result<(), String> {
     validate_with(&rec, &node, &pk)
 }
 
-/// go's `ExtractPublicKey` fallback (`ipns/record.go:710-729`): the name must
-/// inline the public key. Peer IDs derived from an inlined key carry the
-/// protobuf-encoded key as their multihash digest, so the digest *is* the
-/// public key. Ed25519 is the case that matters for IPNS, and go returns
-/// `ErrPublicKeyNotFound` for anything it cannot inline without a key book.
+/// Fallback when the record embeds no public key: the name must inline it.
+/// Peer IDs derived from an inlined key carry the protobuf-encoded key as
+/// their multihash digest, so the digest *is* the public key. Anything that
+/// cannot be inlined without a key book fails as a missing public key.
 fn peer_id_public_key(peer: &PeerId) -> Result<libp2p_identity::PublicKey, String> {
     let mh = peer.as_ref();
     libp2p_identity::PublicKey::try_decode_protobuf(&mh.digest()[..])
         .map_err(|_| "public key not found".to_string())
 }
 
-/// go's `Validate(rec, pk)` (`ipns/validation.go:33-83`).
+/// Validates the parsed record and its CBOR data against `pk`.
 fn validate_with(
     rec: &IpnsRecord,
     node: &dag_cbor::Value,
@@ -231,8 +224,7 @@ fn validate_with(
         .filter(|d| !d.is_empty())
         .ok_or("record is malformed")?;
 
-    // (4)+(6) Verify the signature over `ipns-signature:` ++ Data
-    // (`ipns/record.go:628-632`).
+    // (4)+(6) Verify the signature over `ipns-signature:` ++ Data.
     let mut signed = b"ipns-signature:".to_vec();
     signed.extend_from_slice(data);
     if !pk.verify(&signed, sig2) {
@@ -240,15 +232,15 @@ fn validate_with(
     }
 
     // (5) The CBOR document must agree with the legacy protobuf fields when
-    // either of them is present (`ipns/validation.go:60-65`).
+    // either of them is present.
     let has_v1 = rec.signature_v1.as_ref().is_some_and(|s| !s.is_empty());
     let has_value = rec.value.as_ref().is_some_and(|v| !v.is_empty());
     if has_v1 || has_value {
         validate_cbor_matches_protobuf(rec, node)?;
     }
 
-    // EOL: `rec.Validity()` parses the CBOR `Validity` as RFC3339 and rejects
-    // any validity type other than EOL (`ipns/record.go:290-311`).
+    // EOL: parse the CBOR `Validity` as RFC3339 and reject any validity type
+    // other than EOL.
     let validity_type = int_field(node, KEY_VALIDITY_TYPE)?;
     if validity_type != 0 {
         return Err("record contains an unrecognized validity type".to_string());
@@ -262,7 +254,7 @@ fn validate_with(
         return Err("record is expired".to_string());
     }
 
-    // A negative TTL is rejected (`ipns/validation.go:77-80`).
+    // A negative TTL is rejected.
     let ttl = int_field(node, KEY_TTL)?;
     if ttl < 0 {
         return Err("record is malformed: negative TTL".to_string());
@@ -271,7 +263,7 @@ fn validate_with(
     Ok(())
 }
 
-/// go's `validateCborDataMatchesPbData` (`ipns/validation.go:86-159`).
+/// Checks that the legacy protobuf fields match the CBOR data.
 fn validate_cbor_matches_protobuf(rec: &IpnsRecord, node: &dag_cbor::Value) -> Result<(), String> {
     let value = bytes_field(node, KEY_VALUE)?;
     if rec.value.as_deref().unwrap_or_default() != value.as_slice() {
@@ -318,8 +310,7 @@ fn int_field(node: &dag_cbor::Value, key: &[u8]) -> Result<i64, String> {
         .ok_or_else(|| "record is malformed: field is not an integer".to_string())
 }
 
-/// go's `selectRecord` (`ipns/validation.go:233-256`) over the default
-/// namespaces (`go-libp2p-record@v0.3.1/validator.go:63-72`).
+/// Selects the preferred value for a key in the default namespaces.
 pub(crate) fn select(key: &[u8], vals: &[&[u8]]) -> Result<usize, String> {
     if vals.is_empty() {
         return Err("can't select from no values".to_string());
@@ -327,8 +318,7 @@ pub(crate) fn select(key: &[u8], vals: &[&[u8]]) -> Result<usize, String> {
     let (ns, _) = super::validators::split_key(key)
         .ok_or_else(|| "invalid record keytype".to_string())?;
     match ns {
-        // `PublicKeyValidator.Select` always returns 0
-        // (`go-libp2p-record@v0.3.1/pubkey.go:51-53`).
+        // `/pk` selection always returns the first value.
         b"pk" => Ok(0),
         b"ipns" => {
             let mut recs = Vec::with_capacity(vals.len());
@@ -341,8 +331,8 @@ pub(crate) fn select(key: &[u8], vals: &[&[u8]]) -> Result<usize, String> {
     }
 }
 
-/// go's `selectRecord`: highest sequence, then latest validity, then the
-/// byte-wise larger value when the two are unordered (`ipns/validation.go:233-256`).
+/// Selects the preferred record: highest sequence, then latest validity, then
+/// the byte-wise larger value when the two are unordered.
 fn select_record(recs: &[IpnsRecord], vals: &[&[u8]]) -> Result<usize, String> {
     match recs.len() {
         0 => return Err("no usable records in given set".to_string()),
@@ -362,8 +352,8 @@ fn select_record(recs: &[IpnsRecord], vals: &[&[u8]]) -> Result<usize, String> {
     Ok(best)
 }
 
-/// go's `compare` (`ipns/record.go:662-706`): V2 beats V1, then sequence,
-/// then validity. `Equal` is go's `0` ("cannot be ordered").
+/// Orders records: V2 beats V1, then sequence, then validity. `Equal` means
+/// the records could not be ordered.
 fn compare(a: &IpnsRecord, b: &IpnsRecord) -> Result<std::cmp::Ordering, String> {
     use std::cmp::Ordering;
     let a_v2 = a.signature_v2.is_some();
@@ -401,8 +391,7 @@ fn cbor_eol(data: &Option<Vec<u8>>) -> Result<std::time::SystemTime, String> {
         .map_err(|_| "record contains an invalid validity".to_string())
 }
 
-/// go's `util.ParseRFC3339` (`boxo@v0.43.0/util/time.go:8-15`): RFC3339 with
-/// optional fractional seconds, parsed as UTC.
+/// Parses RFC3339 with optional fractional seconds as UTC.
 pub(crate) fn parse_rfc3339(s: &str) -> Result<web_time::SystemTime, ()> {
     let b = s.as_bytes();
     // YYYY-MM-DDTHH:MM:SS

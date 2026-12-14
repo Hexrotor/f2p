@@ -181,7 +181,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn random_port_is_in_go_range() {
+    fn random_port_is_in_expected_range() {
         for _ in 0..1000 {
             let p = random_port();
             assert!((10_000..65_535).contains(&p), "{p}");

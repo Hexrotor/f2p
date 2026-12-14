@@ -222,8 +222,7 @@ impl Config {
         self
     }
 
-    /// Sets the idle keep-alive interval, i.e. go-yamux's `EnableKeepAlive`
-    /// with `KeepAliveInterval` (default 30 s). `None` disables it.
+    /// Sets the idle keep-alive interval (default 30 s). `None` disables it.
     pub fn set_keep_alive_interval(
         &mut self,
         interval: Option<std::time::Duration>,
@@ -233,7 +232,7 @@ impl Config {
     }
 
     /// Sets how long a keep-alive PING waits for its PONG before the
-    /// connection is closed (go-yamux's `ConnectionWriteTimeout`, default 10 s).
+    /// connection is closed (default 10 s).
     pub fn set_keep_alive_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
         self.0.set_keep_alive_timeout(timeout);
         self

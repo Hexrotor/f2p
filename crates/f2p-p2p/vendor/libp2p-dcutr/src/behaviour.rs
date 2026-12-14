@@ -86,14 +86,12 @@ pub struct Behaviour {
 
     /// Whether the hole-punch service has been enabled.
     ///
-    /// go-libp2p does not register `/libp2p/dcutr` — and therefore does not
-    /// accept or initiate a single DCUtR exchange — until the host has at least
-    /// one *public* direct address (`holepunch/svc.go:113-143`). Until then a
-    /// node behind a NAT would advertise a protocol it cannot use, and every
-    /// inbound relayed connection would trigger a pointless hole-punch attempt.
+    /// The service is disabled until the host has at least one *public* direct
+    /// address: until then a node behind a NAT would advertise a protocol it
+    /// cannot use, and every inbound relayed connection would trigger a
+    /// pointless hole-punch attempt.
     ///
-    /// Once set, the latch never clears: go's `waitForPublicAddr` breaks out of
-    /// its polling loop for good (`svc.go:126-131`).
+    /// Once set, the latch never clears.
     enabled: bool,
 
     /// Whether this behaviour is allowed to enable itself. Defaults to `true`.
@@ -118,7 +116,7 @@ impl Behaviour {
     /// Turn the service on or off explicitly.
     ///
     /// `false` also stops it from enabling itself on a later public address,
-    /// i.e. it is the operator switch. `true` is the go latch: the caller has
+    /// i.e. it is the operator switch. `true` sets the latch: the caller has
     /// decided the node is publicly reachable.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -127,15 +125,13 @@ impl Behaviour {
         }
     }
 
-    /// go's `waitForPublicAddr` (`holepunch/svc.go:113-143`): enable once a
-    /// public, non-relayed address is known.
+    /// Enables the service once a public, non-relayed address is known.
     ///
-    /// go feeds this from `HolePunchAddrs()` — the host's direct public
-    /// addresses, reachable or unreachable, plus addresses observed by even a
-    /// single peer (`addrs_manager.go:486-499`). The rust equivalents are the
-    /// listen and confirmed-external addresses flowing through `FromSwarm`; a
-    /// relay reservation is excluded because its address carries
-    /// `/p2p-circuit`, which a hole punch cannot dial.
+    /// The inputs are the host's direct public addresses, reachable or
+    /// unreachable, plus addresses observed by even a single peer. They arrive
+    /// through `FromSwarm` as listen and confirmed-external addresses; a relay
+    /// reservation is excluded because its address carries `/p2p-circuit`,
+    /// which a hole punch cannot dial.
     fn maybe_enable(&mut self, addr: &Multiaddr) {
         if self.enabled || !self.auto_enable {
             return;
@@ -231,9 +227,8 @@ impl NetworkBehaviour for Behaviour {
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         if is_relayed(local_addr) {
-            // go has not registered the protocol at all until the service is
-            // enabled, so a relayed connection never becomes upgradeable
-            // (`holepunch/svc.go:113-143`).
+            // The protocol is not registered at all until the service is
+            // enabled, so a relayed connection never becomes upgradeable.
             if !self.enabled {
                 return Ok(Either::Right(dummy::ConnectionHandler));
             }
@@ -401,12 +396,10 @@ impl NetworkBehaviour for Behaviour {
             }
             FromSwarm::DialFailure(dial_failure) => self.on_dial_failure(dial_failure),
             FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate { addr }) => {
-                // go never records these observations in the first place
-                // (`observedaddrs/manager.go:364-383`): a relayed observation is
-                // the address of the relay, not of us, and an RFC 6052 NAT64
-                // observation is specific to the peer that converted it. Both
-                // are dropped before `HolePunchAddrs()` ever sees them, so they
-                // must not enable the service here either.
+                // These observations are never recorded: a relayed observation
+                // is the address of the relay, not of us, and an RFC 6052
+                // NAT64 observation is specific to the peer that converted
+                // it. Both must not become candidates or enable the service.
                 if is_relayed(addr) || is_nat64(addr) {
                     return;
                 }
@@ -414,12 +407,11 @@ impl NetworkBehaviour for Behaviour {
                 self.maybe_enable(addr);
             }
             // A confirmed external address is by definition one the host
-            // believes is reachable, so it is the strongest form of go's
-            // `HolePunchAddrs()` input.
+            // believes is reachable, so it is the strongest input for enabling
+            // the service.
             FromSwarm::ExternalAddrConfirmed(confirmed) => self.maybe_enable(confirmed.addr),
             // A listen address can itself be public (a node with a routable IP
-            // and no NAT), which is exactly what go's `DirectAddrs()` contains
-            // (`addrs_manager.go:501-506`).
+            // and no NAT), so it also counts as a direct public address.
             FromSwarm::NewListenAddr(listen) => self.maybe_enable(listen.addr),
             _ => {}
         }
@@ -467,23 +459,19 @@ fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| p == Protocol::P2pCircuit)
 }
 
-/// go-multiaddr's `IsNAT64IPv4ConvertedIPv6Addr` (`net/ip.go:139-145`): the
-/// leading component is an IPv6 address in one of the NAT64 prefixes
-/// (`private.go:56-59`, RFC 8215 and RFC 6052). go's observed-address manager
-/// drops such observations (`observedaddrs/manager.go:374-377`), because an
-/// address translated by a peer's NAT64 is specific to that peer, not publicly
-/// routable.
+/// Whether the leading component is an IPv6 address in one of the NAT64
+/// prefixes (RFC 8215 and RFC 6052). Such observations are dropped, because
+/// an address translated by a peer's NAT64 is specific to that peer, not
+/// publicly routable.
 fn is_nat64(addr: &Multiaddr) -> bool {
     matches!(addr.iter().next(), Some(Protocol::Ip6(ip)) if in_addr_range_v6(ip, &NAT64))
 }
 
-/// go-multiaddr's `IsPublicAddr` (`go-multiaddr/net/private.go:114-167`), which
-/// is what `HolePunchAddrs()` filters on (`addrs_manager.go:498`).
+/// Whether a multiaddr is considered publicly reachable.
 ///
-/// Only the IP and DNS branches can make an address public: go's `ForEach`
-/// callback returns `false` for every other component, which stops the
-/// iteration at the first one (`private.go:118-165`). So `/p2p-circuit/ip4/…`
-/// is **not** public to go, and must not be here either.
+/// Only the IP and DNS branches can make an address public; any other leading
+/// component stops the iteration with `false`. So `/p2p-circuit/ip4/…` is
+/// **not** public.
 fn is_public_addr(addr: &Multiaddr) -> bool {
     for component in addr.iter() {
         match component {
@@ -492,18 +480,16 @@ fn is_public_addr(addr: &Multiaddr) -> bool {
             }
             Protocol::Ip6(ip) => {
                 // IP6 documentation prefix is a subset of global unicast, so
-                // the unroutable set is subtracted (`private.go:125-134`).
+                // the unroutable set is subtracted.
                 // A private or link-local IPv6 address is outside 2000::/3, so
                 // the global-unicast check already excludes it.
                 let public_unicast =
                     in_addr_range_v6(ip, &GLOBAL_UNICAST) && !in_addr_range_v6(ip, &UNROUTABLE6);
-                // RFC 8215 / RFC 6052 NAT64 prefixes. go counts these public
-                // because a false negative is worse than a false positive
-                // (`private.go:135-142`).
+                // RFC 8215 / RFC 6052 NAT64 prefixes. These count as public
+                // because a false negative is worse than a false positive.
                 return public_unicast || in_addr_range_v6(ip, &NAT64);
             }
-            // `P_IP6ZONE` is the one component go skips and keeps iterating
-            // (`private.go:120-121`).
+            // `/ip6zone` is skipped and iteration continues.
             Protocol::Ip6zone(_) => {}
             Protocol::Dns(name)
             | Protocol::Dns4(name)
@@ -522,8 +508,8 @@ fn is_public_addr(addr: &Multiaddr) -> bool {
     false
 }
 
-/// go's `isSubdomain` (`private.go:172-174`): `child` equals `parent[1..]` or
-/// ends with `parent`.
+/// Whether `child` equals `parent` without its leading dot, or ends with
+/// `parent`.
 fn is_subdomain(child: &str, parent: &str) -> bool {
     child.ends_with(parent) || Some(child) == parent.strip_prefix('.')
 }
@@ -556,7 +542,7 @@ fn in_addr_range_v6(ip: Ipv6Addr, ranges: &[([u8; 16], u8)]) -> bool {
     })
 }
 
-/// `privateCIDR4` (`go-multiaddr/net/private.go:12-22`).
+/// Private IPv4 ranges (loopback, RFC 1918, CGNAT, link-local).
 const PRIVATE4: [([u8; 4], u8); 6] = [
     ([127, 0, 0, 0], 8),
     ([10, 0, 0, 0], 8),
@@ -567,8 +553,8 @@ const PRIVATE4: [([u8; 4], u8); 6] = [
     ([169, 254, 0, 0], 16),
 ];
 
-/// `unroutableCIDR4` (`private.go:34-45`). Note that 169.254.0.0/16 is in go's
-/// *private* list, not this one.
+/// Unroutable IPv4 ranges. Note that 169.254.0.0/16 is in the *private*
+/// list, not this one.
 const UNROUTABLE4: [([u8; 4], u8); 10] = [
     ([0, 0, 0, 0], 8),
     ([192, 0, 0, 0], 26),
@@ -582,7 +568,7 @@ const UNROUTABLE4: [([u8; 4], u8); 10] = [
     ([255, 255, 255, 255], 32),
 ];
 
-/// `unroutableCIDR6` (`private.go:46-49`).
+/// Unroutable IPv6 ranges.
 const UNROUTABLE6: [([u8; 16], u8); 2] = [
     ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
     (
@@ -591,13 +577,13 @@ const UNROUTABLE6: [([u8; 16], u8); 2] = [
     ),
 ];
 
-/// `globalUnicastCIDR6` (`private.go:51-54`).
+/// Global-unicast IPv6 allocation.
 const GLOBAL_UNICAST: [([u8; 16], u8); 1] = [(
     [0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     3,
 )];
 
-/// `nat64CIDRs` (`private.go:56-59`).
+/// NAT64 IPv6 prefixes (RFC 8215 and RFC 6052).
 const NAT64: [([u8; 16], u8); 2] = [
     (
         [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -609,8 +595,8 @@ const NAT64: [([u8; 16], u8); 2] = [
     ),
 ];
 
-/// `unResolvableDomains` (`private.go:65-73`).
+/// Domains that never resolve to a publicly reachable endpoint.
 const UNRESOLVABLE_DOMAINS: [&str; 3] = [".in-addr.arpa", ".ip6.arpa", ".invalid"];
 
-/// `privateUseDomains` (`private.go:78-87`).
+/// Private-use DNS suffixes.
 const PRIVATE_USE_DOMAINS: [&str; 3] = [".home.arpa", ".local", ".test"];

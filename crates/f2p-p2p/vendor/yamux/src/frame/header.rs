@@ -223,7 +223,7 @@ pub enum WindowUpdate {}
 #[derive(Clone, Debug)]
 pub enum Ping {}
 
-/// Go Away message type.
+/// `GoAway` message type.
 #[derive(Clone, Debug)]
 pub enum GoAway {}
 

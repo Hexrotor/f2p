@@ -221,13 +221,11 @@ fn bootstrap() {
                                     }
                                 }
                                 // The lookup terminates once the β closest live
-                                // peers have answered, which is go's
-                                // `isLookupTermination` (`query.go:381-389`).
-                                // go's `Refresh` therefore does not necessarily
-                                // reach every peer in the network, so requiring
-                                // the bucket to hold all of them would encode
-                                // rust's old "query k nearest" semantics. What
-                                // must hold is that bootstrap learned peers, never
+                                // peers have answered, so a refresh does not
+                                // necessarily reach every peer in the network.
+                                // Requiring the bucket to hold all of them would
+                                // encode "query k nearest" semantics. What must
+                                // hold is that bootstrap learned peers, never
                                 // itself, and never a peer outside the test swarm.
                                 assert!(
                                     !known.is_empty(),
@@ -323,14 +321,13 @@ fn query_iter() {
                             assert_eq!(swarm.behaviour_mut().queries.size(), 0);
                             let peer_ids =
                                 ok.peers.into_iter().map(|p| p.peer_id).collect::<Vec<_>>();
-                            // go's lookup stops once the β closest *live* peers
-                            // have answered (`query.go:381-389`) and its result
-                            // set is `GetClosestNInStates(k, Heard, Waiting,
-                            // Queried)` (`query.go:256`) — it does not promise
-                            // every node in the network. What must hold is that
-                            // the returned set is *the closest* β-or-more
-                            // answers: no unqueried node is closer than a
-                            // returned one it displaced.
+                            // A lookup stops once the β closest *live* peers
+                            // have answered, and its result set contains up to k
+                            // peers in the heard, waiting or queried states — it
+                            // does not promise every node in the network. What
+                            // must hold is that the returned set is *the closest*
+                            // β-or-more answers: no unqueried node is closer than
+                            // a returned one it displaced.
                             assert!(
                                 !peer_ids.is_empty(),
                                 "a lookup that reached peers must return some"
@@ -345,15 +342,13 @@ fn query_iter() {
                                 got.windows(2).all(|w| w[0] <= w[1]),
                                 "the result must be ordered by distance: {got:?}"
                             );
-                            // go's result set is the k closest peers the lookup
-                            // **heard about** (`GetClosestNInStates(k, Heard,
-                            // Waiting, Queried)`, `query.go:256`). It is not
-                            // required to be a prefix of every node in the
+                            // The result set is the k closest peers the lookup
+                            // **heard about** (heard, waiting or queried). It is
+                            // not required to be a prefix of every node in the
                             // network: β-termination stops the lookup as soon as
-                            // the β closest live peers answered
-                            // (`query.go:381-389`), so a closer node nobody
-                            // mentioned yet legitimately stays unknown. What
-                            // must hold: every returned peer is a network
+                            // the β closest live peers answered, so a closer node
+                            // nobody mentioned yet legitimately stays unknown.
+                            // What must hold: every returned peer is a network
                             // member, the set is distance-ordered, and the
                             // closest returned peer is the closest one the
                             // lookup could reach.
@@ -533,12 +528,11 @@ fn get_closest_with_different_num_results_inner(num_results: usize, replication_
                         ..
                     }))) => {
                         assert_eq!(&ok.key[..], search_target.to_bytes().as_slice());
-                        // go's `get_closest_peers` returns
-                        // `GetClosestNInStates(k, Heard, Waiting, Queried)`
-                        // (`query.go:256`), capped at the requested count. It is
-                        // not padded up to that count: β-termination stops the
-                        // lookup once the β closest live peers have answered
-                        // (`query.go:381-389`), so a small table or a lookup that
+                        // `get_closest_peers` returns up to k peers in the heard,
+                        // waiting or queried states, capped at the requested
+                        // count. It is not padded up to that count:
+                        // β-termination stops the lookup once the β closest live
+                        // peers have answered, so a small table or a lookup that
                         // ran out of unheard peers returns fewer. The bound is
                         // what is guaranteed — never more than requested, never
                         // more than K.
@@ -840,13 +834,12 @@ fn put_record() {
                     {
                         assert_eq!(actual.len(), 0);
                     } else {
-                        // go's `PutValue` sends PUT_VALUE to every peer the
-                        // lookup returned and only logs a failure
-                        // (`routing.go:80-98`), and that lookup returns
-                        // `GetClosestNInStates(k, ...)` (`query.go:256`) — up to
-                        // k peers, not the replication factor. So the record
-                        // lands on at least `replication_factor` nodes (the
-                        // quorum this test uses) and never outside the k closest.
+                        // `PutValue` sends PUT_VALUE to every peer the lookup
+                        // returned and only logs a failure. The lookup returns
+                        // up to k peers, not the replication factor, so the
+                        // record lands on at least `replication_factor` nodes
+                        // (the quorum this test uses) and never outside the k
+                        // closest.
                         assert!(actual.len() >= replication_factor.get());
 
                         let actual_not_expected =
@@ -1123,17 +1116,13 @@ fn add_provider() {
 
                 // A round of publishing is complete. Consume the results.
                 //
-                // go announces to every peer `GetClosestPeers` returned
-                // (`routing.go:453-485`), and that lookup's result set is
-                // `GetClosestNInStates(k, ...)` (`query.go:256`) — up to k
-                // peers, not the replication factor. Each per-peer send is
-                // best effort: `classicProvide` only logs the error
-                // (`routing.go:480-482`), so a round can legitimately land on
-                // fewer than `replication_factor` peers. rust's old test
-                // asserted exactly `replication_factor` recipients, which is
-                // rust's semantic, not go's. What must hold under go's rules
-                // is that the announcement went out at all, and that no peer
-                // outside the k closest stored it.
+                // Announcements go to every peer `GetClosestPeers` returned,
+                // and that lookup's result set is up to k peers, not the
+                // replication factor. Each per-peer send is best effort: a
+                // failure is only logged, so a round can legitimately land on
+                // fewer than `replication_factor` peers. What must hold is that
+                // the announcement went out at all, and that no peer outside
+                // the k closest stored it.
                 while let Some(key) = results.pop() {
                     // Collect the nodes that have a provider record for `key`.
                     let actual = swarms
@@ -1753,13 +1742,12 @@ fn get_closest_peers_should_return_up_to_k_peers() {
                         ))) => {
                             assert_eq!(&ok.key[..], search_target.to_bytes().as_slice());
                             // The replication factor must not cap the result:
-                            // go's `GetClosestPeers` asks for
-                            // `GetClosestNInStates(bucketSize, Heard, Waiting,
-                            // Queried)` (`query.go:256`), and `bucketSize` is
-                            // always K. It is an upper bound, not a promise —
-                            // β-termination (`query.go:381-389`) can stop the
-                            // lookup with fewer answers known. So: never more
-                            // than K, and never limited by replication_factor.
+                            // `GetClosestPeers` asks for `bucket_size` peers in
+                            // the heard, waiting or queried states, and the
+                            // bucket size is always K. It is an upper bound,
+                            // not a promise — β-termination can stop the lookup
+                            // with fewer answers known. So: never more than K,
+                            // and never limited by replication_factor.
                             assert!(
                                 ok.peers.len() <= k_value,
                                 "Expected at most K_VALUE ({k_value}) peers but got {}",

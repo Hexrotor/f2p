@@ -67,7 +67,7 @@ impl Rtt {
     }
 
     /// Sends a ping regardless of the RTT schedule, unless one is already
-    /// outstanding. Used by go-yamux's idle keep-alive (`EnableKeepAlive`).
+    /// outstanding. Used by the idle keep-alive.
     pub(crate) fn force_ping(&mut self) -> Option<Frame<Ping>> {
         let inner = &mut self.inner.lock();
         if matches!(inner.state, RttState::AwaitingPong { .. }) {
@@ -89,9 +89,9 @@ impl Rtt {
         matches!(self.inner.lock().state, RttState::AwaitingPong { .. })
     }
 
-    /// Treat the outstanding ping as the keep-alive probe. go's keep-alive
-    /// `Ping()` proves liveness with whichever ping is in flight; if an RTT
-    /// ping is already waiting, it becomes the probe instead of being skipped.
+    /// Treat the outstanding ping as the keep-alive probe. Keep-alive proves
+    /// liveness with whichever ping is in flight; if an RTT ping is already
+    /// waiting, it becomes the probe instead of being skipped.
     pub(crate) fn mark_keep_alive_awaiting(&mut self) {
         let mut inner = self.inner.lock();
         if matches!(inner.state, RttState::AwaitingPong { .. }) {
@@ -100,9 +100,8 @@ impl Rtt {
     }
 
     /// Whether the outstanding **keep-alive** ping has waited longer than
-    /// `timeout`. go only closes on a missed keep-alive PONG; a missed RTT
-    /// measurement PONG is logged and ignored (`session.go:468-471` vs
-    /// `doMeasureRTT`).
+    /// `timeout`. Only a missed keep-alive PONG closes the connection; a
+    /// missed RTT measurement PONG is logged and ignored.
     pub(crate) fn keep_alive_pong_overdue(&self, timeout: Duration) -> bool {
         let inner = self.inner.lock();
         match &inner.state {

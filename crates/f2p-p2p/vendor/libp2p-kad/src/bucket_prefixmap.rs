@@ -1,11 +1,9 @@
-// Code generated the same way as go-libp2p-kbucket's
-// generate/main.go: scan `i` upward, record the first 4-byte
-// suffix whose SHA-256 image starts with the 16-bit prefix `i`.
+// Generated table: scan `i` upward, recording the first 4-byte suffix
+// whose SHA-256 image starts with the 16-bit prefix `i`.
 // DO NOT EDIT.
 
-/// go's `keyPrefixMap` (`go-libp2p-kbucket bucket_prefixmap.go`):
-/// `KEY_PREFIX_MAP[p]` is the preimage suffix whose SHA-256 starts
-/// with the big-endian 16-bit prefix `p`.
+/// Preimage lookup table: `KEY_PREFIX_MAP[p]` is the 4-byte suffix whose
+/// SHA-256 digest starts with the big-endian 16-bit prefix `p`.
 pub(crate) static KEY_PREFIX_MAP: [u32; 65536] = [
     77591, 94053, 60620, 45849, 22417, 13238, 102507, 179931, 43971, 15812, 24466, 64694,
     28421, 80794, 13447, 118511, 740, 6439, 164565, 160996, 29829, 65024, 115728, 46297,

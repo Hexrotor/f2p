@@ -107,11 +107,10 @@ impl QueryPool {
 
     /// Adds a fixed-peer query with its own timeout.
     ///
-    /// go gives the lookup check a shorter budget than ordinary lookups:
-    /// `lookupCheckTimeout` is `RoutingTable.RefreshQueryTimeout` (10 s,
-    /// `internal/config/config.go:160`) while normal queries run under the
-    /// caller's context. The pool's single `config.timeout` cannot express
-    /// that, so the deadline is stored with the query.
+    /// The lookup check uses a shorter budget (10 s) than ordinary lookups,
+    /// which run under the caller's context. The pool's single
+    /// `config.timeout` cannot express that, so the deadline is stored with
+    /// the query.
     pub(crate) fn add_fixed_with_timeout<I>(
         &mut self,
         peers: I,
@@ -135,7 +134,7 @@ impl QueryPool {
     /// The lookup check probes a peer precisely *because* it is not in the
     /// table, so `handle_pending_outbound_connection` — which reads the
     /// buckets and the running queries — would otherwise produce an empty
-    /// address list and the dial would fail with `NoAddresses`. go's message
+    /// address list and the dial would fail with `NoAddresses`. A message
     /// sender dials with the peerstore's addresses; these are the same ones.
     pub(crate) fn set_query_addrs(
         &mut self,
@@ -189,14 +188,11 @@ impl QueryPool {
         T: Into<KeyBytes> + Clone,
         I: IntoIterator<Item = Key<PeerId>>,
     {
-        // go's `constructLookupResult` returns
-        // `GetClosestNInStates(q.dht.bucketSize, Heard, Waiting, Queried)`
-        // (`query.go:256`), i.e. up to k = bucket size, for **every** lookup
-        // built on `runQuery`. AddProvider and PutValue then send to each of
-        // those peers (`routing.go:453-485`, `:75-98`), so capping the result
-        // set at the replication factor would announce to fewer peers than go
-        // does. `GetClosestPeers` keeps its explicit `num_results`; bootstrap
-        // already uses k.
+        // Every iterative lookup returns up to k = bucket size peers in the
+        // heard, waiting or queried states. AddProvider and PutValue then send
+        // to each of those peers, so capping the result set at the replication
+        // factor would announce to fewer peers than intended. `GetClosestPeers`
+        // keeps its explicit `num_results`; bootstrap already uses k.
         let num_results = match info {
             QueryInfo::GetClosestPeers {
                 num_results: val, ..
@@ -358,8 +354,8 @@ pub(crate) struct Query {
     pub(crate) pending_rpcs: SmallVec<[(PeerId, HandlerIn); K_VALUE.get()]>,
     /// Per-query timeout, overriding the pool's.
     ///
-    /// go's lookup check uses `lookupCheckTimeout` (10 s) rather than the
-    /// caller's context that every other query inherits.
+    /// The lookup check uses a 10 s timeout rather than the caller's context
+    /// that every other query inherits.
     pub(crate) timeout: Option<Duration>,
 }
 
@@ -381,7 +377,7 @@ impl QueryPeers {
         }
     }
 
-    /// Peers that answered the query successfully (go's `PeerQueried`).
+    /// Peers that answered the query successfully.
     pub(crate) fn succeeded_iter(&self) -> impl Iterator<Item = PeerId> + '_ {
         match &self.peer_iter {
             QueryPeerIter::Closest(iter) => Either::Left(Either::Left(iter.succeeded().copied())),
@@ -392,7 +388,7 @@ impl QueryPeers {
         }
     }
 
-    /// Peers still in flight (go's `PeerWaiting`) when the lookup ended.
+    /// Peers still in flight when the lookup ended.
     pub(crate) fn waiting_iter(&self) -> impl Iterator<Item = PeerId> + '_ {
         match &self.peer_iter {
             QueryPeerIter::Closest(iter) => Either::Left(iter.waiting().copied()),
@@ -414,8 +410,8 @@ impl QueryPeers {
 
     /// `into_peerinfos_iter` with each peer's final lookup state.
     ///
-    /// `FindPeer` must distinguish go's `PeerQueried`/`PeerWaiting` from
-    /// `PeerHeard` (`routing.go:697-706`); a heard-only peer is not a find.
+    /// `FindPeer` must distinguish queried or waiting peers from merely heard
+    /// peers; a heard-only peer is not a find.
     pub(crate) fn into_peerinfos_with_states(
         mut self,
     ) -> impl Iterator<Item = (PeerInfo, peers::closest::PeerStateOut)> {

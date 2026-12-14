@@ -67,9 +67,9 @@ const MAX_ACK_BACKLOG: usize = 256;
 /// https://github.com/paritytech/yamux/issues/100.
 const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
 
-/// Reports transport bytes as `(tx, rx)` deltas, e.g. for the wrapper's
-/// node-scoped bandwidth totals. One sink is shared by all connections of a
-/// node; `None` disables counting.
+/// Reports transport bytes as `(tx, rx)` deltas, e.g. for node-scoped
+/// bandwidth totals. One sink is shared by all connections of a node; `None`
+/// disables counting.
 pub type TrafficSink = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// Yamux configuration.
@@ -86,11 +86,11 @@ pub struct Config {
     max_num_streams: usize,
     read_after_close: bool,
     split_send_size: usize,
-    /// go-yamux's `EnableKeepAlive` + `KeepAliveInterval`: send a PING when
-    /// the connection has been idle for this long. `None` disables it.
+    /// Idle keep-alive interval: send a PING when the connection has received
+    /// nothing for this long. `None` disables keep-alive.
     keep_alive_interval: Option<web_time::Duration>,
     /// How long a keep-alive PING waits for its PONG before the connection is
-    /// closed, i.e. go's `ConnectionWriteTimeout` for the keep-alive `Ping()`.
+    /// closed.
     keep_alive_timeout: web_time::Duration,
     /// Optional byte counter for the underlying socket. `None` disables it.
     traffic: Option<TrafficSink>,
@@ -103,8 +103,8 @@ impl Default for Config {
             max_num_streams: 512,
             read_after_close: true,
             split_send_size: DEFAULT_SPLIT_SEND_SIZE,
-            // go-yamux v5 defaults: EnableKeepAlive true (mux.go:73),
-            // KeepAliveInterval 30 s (mux.go:74), ConnectionWriteTimeout 10 s.
+            // Defaults: keep-alive enabled, 30 s idle interval, 10 s PONG
+            // timeout.
             keep_alive_interval: Some(web_time::Duration::from_secs(30)),
             keep_alive_timeout: web_time::Duration::from_secs(10),
             traffic: None,
@@ -132,17 +132,16 @@ impl std::fmt::Debug for Config {
 impl Config {
     /// Set the idle keep-alive interval, or `None` to disable it.
     ///
-    /// go-yamux sends a PING control frame after `KeepAliveInterval` without
-    /// received data and closes the connection with `ErrKeepAliveTimeout` if
-    /// the PONG does not arrive in time (`session.go:445-471`, `:730-734`).
+    /// Sends a PING control frame after the connection has received no data
+    /// for the interval, and closes it with `KeepAliveTimeout` if the PONG
+    /// does not arrive in time.
     pub fn set_keep_alive_interval(&mut self, interval: Option<std::time::Duration>) -> &mut Self {
         self.keep_alive_interval = interval
             .map(|d| web_time::Duration::new(d.as_secs(), d.subsec_nanos()));
         self
     }
 
-    /// Set how long a keep-alive PING waits for its PONG. go-yamux uses
-    /// `ConnectionWriteTimeout` (10 s by default).
+    /// Set how long a keep-alive PING waits for its PONG. Defaults to 10 s.
     pub fn set_keep_alive_timeout(&mut self, timeout: std::time::Duration) -> &mut Self {
         self.keep_alive_timeout = web_time::Duration::new(timeout.as_secs(), timeout.subsec_nanos());
         self

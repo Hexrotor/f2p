@@ -1,16 +1,15 @@
 //! The subset of DAG-CBOR the IPNS validator needs.
 //!
-//! go decodes IPNS `Data` with `dagcbor.Decode` into a generic IPLD node
-//! (`boxo@v0.43.0/ipns/record.go:221-226`, `validation.go:91-94`). The
-//! validator only ever looks up five named fields and reads them as
-//! bytes/int, so this module implements exactly that: a strict decoder for a
-//! single top-level map whose values are bytes, unsigned/negative integers,
-//! strings, booleans or nested containers, plus a lookup by key.
+//! IPNS `Data` decodes to a generic IPLD node. The validator only ever looks
+//! up five named fields and reads them as bytes/int, so this module implements
+//! exactly that: a strict decoder for a single top-level map whose values are
+//! bytes, unsigned/negative integers, strings, booleans or nested containers,
+//! plus a lookup by key.
 //!
 //! DAG-CBOR is stricter than CBOR: maps must be sorted by the byte-wise
 //! lexicographic order of their encoded keys, duplicate keys are invalid, and
-//! indefinite-length items are forbidden. go's decoder enforces those, so this
-//! one does too — a record that go would reject must not validate here.
+//! indefinite-length items are forbidden. This decoder enforces those rules
+//! too — a malformed record must not validate here.
 
 use std::collections::BTreeMap;
 
@@ -27,7 +26,7 @@ pub(crate) enum Value {
 }
 
 impl Value {
-    /// go's `node.AsBytes()`: only a byte string converts.
+    /// Only a byte string converts.
     pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Bytes(b) => Some(b),
@@ -35,8 +34,8 @@ impl Value {
         }
     }
 
-    /// go's `node.AsInt()`: only an integer converts. IPLD also reports a
-    /// float as `AsInt` failure, which this rejects by construction.
+    /// Only an integer converts. Floats fail conversion as well, which is
+    /// guaranteed by construction since there is no float variant.
     pub(crate) fn as_int(&self) -> Option<i64> {
         match self {
             Value::Int(i) => Some(*i),
@@ -45,8 +44,8 @@ impl Value {
     }
 }
 
-/// Decodes one DAG-CBOR document. Any trailing byte is an error, as go's
-/// decoder rejects a stream with more than one item.
+/// Decodes one DAG-CBOR document. Any trailing byte is an error: a stream
+/// with more than one item is rejected.
 pub(crate) fn decode(input: &[u8]) -> Result<Value, String> {
     let mut d = Decoder { input, pos: 0 };
     let v = d.item()?;

@@ -89,19 +89,17 @@ fn is_tcp_addr(addr: &Multiaddr) -> bool {
 
 /// Whether any component is `/p2p-circuit`.
 ///
-/// An observation carrying it is the relay's address, not ours: go's
-/// `isRelayedAddress` drops exactly these before they reach the observed-address
-/// manager (`p2p/host/observedaddrs/manager.go:379-383`).
+/// An observation carrying it is the relay's address, not ours, so it must
+/// never be recorded as an observed address of the local node.
 fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| p == Protocol::P2pCircuit)
 }
 
-/// go-multiaddr's `IsNAT64IPv4ConvertedIPv6Addr` (`net/ip.go:139-145`): the
-/// leading component is an IPv6 address in one of the NAT64 prefixes
-/// (`net/private.go:56-59`, RFC 8215 `64:ff9b:1::/48` and RFC 6052
-/// `64:ff9b::/96`). go drops such observations
-/// (`observedaddrs/manager.go:374-377`): the address is specific to the peer
-/// that did the translation.
+/// Whether the leading component is an IPv6 address in one of the NAT64
+/// prefixes (RFC 8215 `64:ff9b:1::/48` and RFC 6052 `64:ff9b::/96`).
+///
+/// Such observations are dropped: the address is specific to the peer that
+/// did the translation.
 fn is_nat64(addr: &Multiaddr) -> bool {
     let Some(Protocol::Ip6(ip)) = addr.iter().next() else {
         return false;
@@ -112,12 +110,11 @@ fn is_nat64(addr: &Multiaddr) -> bool {
     rfc6052 || rfc8215
 }
 
-/// go-multiaddr's `IsIPLoopback` (`net/ip.go:61-75`): after an optional
-/// `/ip6zone`, the leading component is `127.0.0.0/8` or `::1`.
+/// Whether the leading address component, after an optional `/ip6zone`, is
+/// `127.0.0.0/8` or `::1`.
 ///
-/// The IPv4-mapped form counts: go runs the address through `net.IP.To4`,
-/// which unwraps `::ffff:127.x.x.x`, so the plain `Ipv6Addr::is_loopback`
-/// (true only for `::1`) would miss it.
+/// The IPv4-mapped form counts: `::ffff:127.x.x.x` is unwrapped and tested
+/// as IPv4, since `Ipv6Addr::is_loopback` is true only for `::1`.
 fn is_ip_loopback(addr: &Multiaddr) -> bool {
     let mut iter = addr.iter();
     let first = match iter.next() {
@@ -134,11 +131,10 @@ fn is_ip_loopback(addr: &Multiaddr) -> bool {
     }
 }
 
-/// go-multiaddr's `IsPrivateAddr` (`net/private.go:177-198`).
+/// Whether a multiaddr is a private address.
 ///
-/// Only the first component after an optional `/ip6zone` is examined, which is
-/// what go's `ma.ForEach` callback does when it returns `false` everywhere
-/// except the zone case.
+/// Only the first component after an optional `/ip6zone` is examined; any
+/// other leading component is not private.
 fn is_private_addr(addr: &Multiaddr) -> bool {
     let mut iter = addr.iter();
     let first = match iter.next() {
@@ -156,12 +152,12 @@ fn is_private_addr(addr: &Multiaddr) -> bool {
     }
 }
 
-/// go-multiaddr's `IsPublicAddr` (`net/private.go:116-167`).
+/// Whether a multiaddr is considered publicly reachable.
 ///
 /// Same iteration rule as [`is_private_addr`]: the answer comes from the first
 /// component after an optional `/ip6zone`, and a component that is neither an
-/// IP nor a DNS name ends the walk with `false`. `/p2p-circuit/ip4/…` is
-/// therefore not public to go.
+/// IP nor a DNS name yields `false`. `/p2p-circuit/ip4/…` is therefore not
+/// public.
 fn is_public_addr(addr: &Multiaddr) -> bool {
     let mut iter = addr.iter();
     let first = match iter.next() {
@@ -174,11 +170,11 @@ fn is_public_addr(addr: &Multiaddr) -> bool {
         }
         Some(Protocol::Ip6(ip)) => {
             // The documentation prefix is a subset of the global-unicast
-            // allocation, so the unroutable set is subtracted (`:125-134`).
+            // allocation, so the unroutable set is subtracted.
             let public_unicast =
                 in_addr_range_v6(ip, &GLOBAL_UNICAST) && !in_addr_range_v6(ip, &UNROUTABLE6);
-            // go counts the NAT64 prefixes public: a false negative is worse
-            // than a false positive (`:135-142`).
+            // NAT64 prefixes count as public: a false negative is worse than
+            // a false positive.
             public_unicast || in_addr_range_v6(ip, &NAT64)
         }
         Some(Protocol::Dns(name))
@@ -193,23 +189,19 @@ fn is_public_addr(addr: &Multiaddr) -> bool {
     }
 }
 
-/// go's `isSubdomain` (`net/private.go:172-174`): equal to `parent[1..]`, or
-/// the child ends with `parent`.
+/// Whether `child` equals `parent` without its leading dot, or ends with
+/// `parent`.
 fn is_subdomain(child: &str, parent: &str) -> bool {
     child.ends_with(parent) || Some(child) == parent.strip_prefix('.')
 }
 
-/// go's `filterAddrs` (`p2p/protocol/identify/id.go:1084-1095`), applied to a
-/// peer's advertised addresses before they are believed:
+/// Filters a peer's advertised addresses according to the remote address of
+/// the connection we received them over:
 ///
-/// ```go
-/// switch {
-/// case manet.IsIPLoopback(remote):     return addrs
-/// case manet.IsPrivateAddr(remote):    drop loopback addresses
-/// case manet.IsPublicAddr(remote):     keep only public addresses
-/// default:                             return addrs
-/// }
-/// ```
+/// * remote is loopback: keep all addresses;
+/// * remote is private: drop loopback addresses;
+/// * remote is public: keep only public addresses;
+/// * otherwise: keep all addresses.
 ///
 /// The point is not to leak our internal addresses to a peer that cannot use
 /// them: a LAN peer is told the LAN addresses and not the loopback ones, and a
@@ -226,24 +218,14 @@ fn filter_addrs(addrs: Vec<Multiaddr>, remote: &Multiaddr) -> Vec<Multiaddr> {
     }
 }
 
-/// The listen addresses one connection advertises, i.e. go's
-/// `createBaseIdentifyResponse` loop (`id.go:652-659`):
-///
-/// ```go
-/// viaLoopback := manet.IsIPLoopback(localAddr) || manet.IsIPLoopback(remoteAddr)
-/// for _, addr := range snapshot.addrs {
-///     if !viaLoopback && manet.IsIPLoopback(addr) { continue }
-///     ...
-/// }
-/// ```
+/// The listen addresses one connection advertises.
 ///
 /// A connection that does not run over loopback never advertises a loopback
 /// address, because the peer cannot reach it. A loopback connection advertises
 /// everything, which is what keeps a local test network working.
 ///
 /// Only the *unsigned* `listen_addrs` are filtered; the signed peer record
-/// still carries the full set, as in go (`addrs_manager.go:347-373` builds it
-/// from `publishedAddrs` with no loopback rule).
+/// still carries the full set, built without the loopback rule.
 pub(crate) fn advertised_listen_addrs(
     external_addresses: &HashSet<Multiaddr>,
     via_loopback: bool,
@@ -255,7 +237,7 @@ pub(crate) fn advertised_listen_addrs(
         .collect()
 }
 
-/// `privateCIDR4` (`go-multiaddr/net/private.go:12-22`).
+/// Private IPv4 ranges (loopback, RFC 1918, CGNAT, link-local).
 const PRIVATE4: [([u8; 4], u8); 6] = [
     ([127, 0, 0, 0], 8),
     ([10, 0, 0, 0], 8),
@@ -265,14 +247,14 @@ const PRIVATE4: [([u8; 4], u8); 6] = [
     ([169, 254, 0, 0], 16),
 ];
 
-/// `privateCIDR6` (`private.go:23-30`).
+/// Private IPv6 ranges (loopback, ULA, link-local).
 const PRIVATE6: [([u8; 16], u8); 3] = [
     ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 128),
     ([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7),
     ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
 ];
 
-/// `unroutableCIDR4` (`private.go:34-45`).
+/// Unroutable IPv4 ranges.
 const UNROUTABLE4: [([u8; 4], u8); 10] = [
     ([0, 0, 0, 0], 8),
     ([192, 0, 0, 0], 26),
@@ -286,7 +268,7 @@ const UNROUTABLE4: [([u8; 4], u8); 10] = [
     ([255, 255, 255, 255], 32),
 ];
 
-/// `unroutableCIDR6` (`private.go:46-49`).
+/// Unroutable IPv6 ranges.
 const UNROUTABLE6: [([u8; 16], u8); 2] = [
     ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
     (
@@ -295,13 +277,13 @@ const UNROUTABLE6: [([u8; 16], u8); 2] = [
     ),
 ];
 
-/// `globalUnicastCIDR6` (`private.go:51-54`).
+/// Global-unicast IPv6 allocation.
 const GLOBAL_UNICAST: [([u8; 16], u8); 1] = [(
     [0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     3,
 )];
 
-/// `nat64CIDRs` (`private.go:56-59`).
+/// NAT64 IPv6 prefixes (RFC 8215 and RFC 6052).
 const NAT64: [([u8; 16], u8); 2] = [
     (
         [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -313,10 +295,10 @@ const NAT64: [([u8; 16], u8); 2] = [
     ),
 ];
 
-/// `unResolvableDomains` (`private.go:65-73`).
+/// Domains that never resolve to a publicly reachable endpoint.
 const UNRESOLVABLE_DOMAINS: [&str; 3] = [".in-addr.arpa", ".ip6.arpa", ".invalid"];
 
-/// `privateUseDomains` (`private.go:78-87`).
+/// Private-use DNS suffixes.
 const PRIVATE_USE_DOMAINS: [&str; 3] = [".home.arpa", ".local", ".test"];
 
 fn in_addr_range_v4(ip: std::net::Ipv4Addr, ranges: &[([u8; 4], u8)]) -> bool {
@@ -388,9 +370,9 @@ pub struct Behaviour {
 
     listen_addresses: ListenAddresses,
     external_addresses: ExternalAddresses,
-    /// When set, the address set this behaviour advertises, supplied by the
-    /// wrapper's `AddrsFactory` (go's `applyAddrsFactory` output). `None` keeps
-    /// the behaviour's own listen + external set.
+    /// When set, the address set this behaviour advertises, supplied by an
+    /// external address factory. `None` keeps the behaviour's own listen +
+    /// external set.
     addr_override: Option<HashSet<Multiaddr>>,
 }
 
@@ -605,9 +587,8 @@ impl Behaviour {
     }
 
     fn all_addresses(&self) -> HashSet<Multiaddr> {
-        // The wrapper's `AddrsFactory` output, when installed: go's
-        // `applyAddrsFactory` is the single source of what identify advertises
-        // (`addrs_manager.go:476-484`).
+        // An explicitly supplied address override, when installed, is the
+        // single source of what identify advertises.
         if let Some(addrs) = &self.addr_override {
             return addrs.clone();
         }
@@ -618,14 +599,14 @@ impl Behaviour {
         addrs
     }
 
-    /// Overrides the address set this behaviour advertises, i.e. the output of
-    /// the wrapper's `AddrsFactory` (go's `applyAddrsFactory`).
+    /// Overrides the address set this behaviour advertises, e.g. with the
+    /// output of a node-level address factory.
     ///
-    /// The wrapper's actor runs the factory after the swarm emitted its event,
-    /// so it sets the result here; every connected handler is notified exactly
-    /// as a listen/external address change would notify it, and the next
-    /// identify push (and the signed peer record inside each response) uses the
-    /// new set. `None` restores the behaviour's own listen + external set.
+    /// The factory runs after the swarm emitted its address event, so its
+    /// result is applied here; every connected handler is notified exactly as
+    /// a listen/external address change would notify it, and the next identify
+    /// push (and the signed peer record inside each response) uses the new
+    /// set. `None` restores the behaviour's own listen + external set.
     pub fn set_addr_override(&mut self, addrs: Option<HashSet<Multiaddr>>) {
         if self.addr_override == addrs {
             return;
@@ -649,14 +630,14 @@ impl Behaviour {
         _connection_id: ConnectionId,
         observed: &Multiaddr,
     ) {
-        // go never records these observations: a relayed observation is the
+        // Never record these observations: a relayed observation is the
         // relay's address, and a NAT64-translated one belongs to the peer that
-        // translated it (`observedaddrs/manager.go:364-383`). Dropping them
-        // here matters because `_address_translation` below replaces only the
-        // first component, so an `/ip4/<relay>/…/p2p-circuit` observation would
-        // otherwise become `/ip4/<relay-ip>/tcp/<our-port>` — indistinguishable
-        // from a genuine port mapping, which would then enable DCUtR on a node
-        // that is only reachable through a relay.
+        // translated it. Dropping them here matters because
+        // `_address_translation` below replaces only the first component, so
+        // an `/ip4/<relay>/…/p2p-circuit` observation would otherwise become
+        // `/ip4/<relay-ip>/tcp/<our-port>` — indistinguishable from a genuine
+        // port mapping, which would then enable DCUtR on a node that is only
+        // reachable through a relay.
         if is_relayed(observed) || is_nat64(observed) {
             return;
         }
@@ -726,9 +707,8 @@ impl NetworkBehaviour for Behaviour {
             self.config.agent_version.clone(),
             remote_addr.clone(),
             self.all_addresses(),
-            // go's `viaLoopback := manet.IsIPLoopback(localAddr) || manet.IsIPLoopback(remoteAddr)`
-            // (`p2p/protocol/identify/id.go:652`). An inbound connection has
-            // both halves, so this is the exact test.
+            // A connection runs over loopback when either endpoint does. An
+            // inbound connection has both halves, so this is the exact test.
             is_ip_loopback(local_addr) || is_ip_loopback(remote_addr),
         ))
     }
@@ -760,10 +740,10 @@ impl NetworkBehaviour for Behaviour {
             // shouldn't need to tell the other party?
             addr.clone(),
             self.all_addresses(),
-            // An outbound connection has no local address here: rust's
+            // An outbound connection has no local address here:
             // `ConnectedPoint::Dialer` does not carry one. Reaching a loopback
-            // destination necessarily used the loopback interface, so the
-            // remote half alone answers go's `viaLoopback` for this side.
+            // destination necessarily used the loopback interface, so checking
+            // the remote half alone is sufficient.
             is_ip_loopback(&addr),
         ))
     }
@@ -780,14 +760,11 @@ impl NetworkBehaviour for Behaviour {
                 info.listen_addrs
                     .retain(|addr| multiaddr_matches_peer_id(addr, &peer_id));
 
-                // go's `filterAddrs(addrs, c.RemoteMultiaddr())`
-                // (`p2p/protocol/identify/id.go:809`): the address a peer
-                // advertises is believed only after it is checked against the
-                // connection's remote address. A public peer is not told our
-                // private or loopback addresses, and a LAN peer is not told our
-                // loopback ones. This runs before anything here records the
-                // addresses, which is the equivalent of go calling it before
-                // `Peerstore().AddAddrs`.
+                // The addresses a peer advertises are believed only after
+                // being checked against the connection's remote address. A
+                // public peer is not told our private or loopback addresses,
+                // and a LAN peer is not told our loopback ones. This runs
+                // before anything here records the addresses.
                 if let Some(remote) = self
                     .connected
                     .get(&peer_id)
@@ -1270,13 +1247,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // go's loopback handling for identify addresses.
+    // Loopback handling for identify addresses.
     //
-    // Two rules, both from `go-libp2p/p2p/protocol/identify/id.go`:
+    // Two rules:
     //   - what we advertise on a connection depends on whether that connection
-    //     is loopback (`:652-659`), and
-    //   - what we believe from a peer depends on how we reached it
-    //     (`filterAddrs`, `:1084-1095`).
+    //     is loopback, and
+    //   - what we believe from a peer depends on how we reached it.
     // -----------------------------------------------------------------------
 
     fn addr(s: &str) -> Multiaddr {
@@ -1284,12 +1260,12 @@ mod tests {
     }
 
     #[test]
-    fn is_ip_loopback_matches_go() {
-        // `manet.IsIPLoopback`
+    fn is_ip_loopback_matches_expected() {
+        // is_ip_loopback: IPv4 127.0.0.0/8 and IPv6 ::1.
         assert!(is_ip_loopback(&addr("/ip4/127.0.0.1/tcp/4001")));
         assert!(is_ip_loopback(&addr("/ip4/127.255.0.9/tcp/4001")));
         assert!(is_ip_loopback(&addr("/ip6/::1/tcp/4001")));
-        // The IPv4-mapped form, which go unwraps through `net.IP.To4`.
+        // The IPv4-mapped form is unwrapped and tested as IPv4.
         assert!(is_ip_loopback(&addr("/ip6/::ffff:127.0.0.1/tcp/4001")));
         // A zone is skipped, not treated as the address.
         assert!(is_ip_loopback(&addr("/ip6zone/eth0/ip6/::1/tcp/4001")));
@@ -1300,8 +1276,8 @@ mod tests {
     }
 
     #[test]
-    fn is_private_addr_matches_go() {
-        // `manet.IsPrivateAddr`: localhost, RFC 1918, CGNAT, link-local, ULA.
+    fn is_private_addr_matches_expected() {
+        // Private addresses: loopback, RFC 1918, CGNAT, link-local, ULA.
         for s in [
             "/ip4/127.0.0.1/tcp/1",
             "/ip4/10.1.2.3/tcp/1",
@@ -1315,7 +1291,7 @@ mod tests {
         ] {
             assert!(is_private_addr(&addr(s)), "{s} should be private");
         }
-        // `.localhost` is the one DNS name go counts private (`private.go:189`).
+        // `.localhost` is the one DNS name counted as private.
         assert!(is_private_addr(&addr("/dns4/foo.localhost/tcp/1")));
         // Private-use but *not* loopback-resolving names are dialable.
         assert!(!is_private_addr(&addr("/dns4/foo.local/tcp/1")));
@@ -1323,11 +1299,11 @@ mod tests {
     }
 
     #[test]
-    fn is_public_addr_matches_go() {
+    fn is_public_addr_matches_expected() {
         assert!(is_public_addr(&addr("/ip4/8.8.8.8/tcp/1")));
         assert!(is_public_addr(&addr("/ip4/1.1.1.1/udp/1/quic-v1")));
         assert!(is_public_addr(&addr("/ip6/2606:4700::1111/tcp/1")));
-        // The RFC 6052 NAT64 prefix counts as public in go (`private.go:135-142`).
+        // The RFC 6052 NAT64 prefix counts as public.
         assert!(is_public_addr(&addr("/ip6/64:ff9b::808:808/tcp/1")));
         // A DNS name without a special-use suffix.
         assert!(is_public_addr(&addr("/dns4/example.com/tcp/1")));
@@ -1351,14 +1327,12 @@ mod tests {
             assert!(!is_public_addr(&addr(s)), "{s} should not be public");
         }
 
-        // A leading non-IP, non-DNS component ends the walk with `false`:
-        // go's `ForEach` callback returns `false` for it and iteration stops
-        // (`private.go:118-165`).
+        // A leading non-IP, non-DNS component ends the walk with `false`.
         assert!(!is_public_addr(&addr("/p2p-circuit/ip4/8.8.8.8/tcp/1")));
     }
 
     #[test]
-    fn filter_addrs_matches_go() {
+    fn filter_addrs_matches_expected() {
         let loopback = addr("/ip4/127.0.0.1/tcp/4001");
         let lan = addr("/ip4/192.168.1.5/tcp/4001");
         let public = addr("/ip4/8.8.8.8/tcp/4001");
@@ -1382,14 +1356,14 @@ mod tests {
             vec![public]
         );
 
-        // None of the three (e.g. a discarded prefix): go returns the set
-        // unchanged rather than guessing (`id.go:1092-1094`).
+        // None of the three (e.g. a discarded prefix): the set is returned
+        // unchanged rather than guessed at.
         let relayed = addr("/p2p-circuit");
         assert_eq!(filter_addrs(all.clone(), &relayed), all);
     }
 
     #[test]
-    fn advertised_listen_addrs_matches_go() {
+    fn advertised_listen_addrs_matches_expected() {
         let addrs: HashSet<Multiaddr> = HashSet::from_iter([
             addr("/ip4/127.0.0.1/tcp/4001"),
             addr("/ip4/192.168.1.5/tcp/4001"),

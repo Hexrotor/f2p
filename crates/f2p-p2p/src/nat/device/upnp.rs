@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn random_port_is_in_go_range() {
+    fn random_port_is_in_expected_range() {
         // A random port is drawn from `[10000, 65535)`.
         for _ in 0..1000 {
             let p = random_port();

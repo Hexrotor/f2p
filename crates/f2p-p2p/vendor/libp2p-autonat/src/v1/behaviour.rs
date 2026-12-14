@@ -88,10 +88,9 @@ pub struct Config {
     pub only_global_ips: bool,
     /// Whether this behaviour answers inbound dial-requests.
     ///
-    /// go only installs the `/libp2p/autonat/1.0.0` stream handler when
-    /// `libp2p.EnableNATService()` is set (`p2p/host/autonat/options.go:62-70`,
-    /// `svc.go:250-262`); without it the protocol is not advertised at all.
-    /// Set to `false` to register outbound support only.
+    /// When `true`, the `/libp2p/autonat/1.0.0` stream handler is installed
+    /// and advertised to peers. Set to `false` to support outbound probes
+    /// only; the protocol is then neither registered nor advertised.
     pub as_server: bool,
 }
 
@@ -230,9 +229,9 @@ pub struct Behaviour {
 
 impl Behaviour {
     pub fn new(local_peer_id: PeerId, config: Config) -> Self {
-        // go: the stream handler is installed only when the NAT service is
-        // enabled (`svc.go:250-262`), so without it `/libp2p/autonat/1.0.0` is
-        // outbound-only and never advertised by identify.
+        // The stream handler is installed only when the NAT service is
+        // enabled, so without it `/libp2p/autonat/1.0.0` is outbound-only and
+        // never advertised by identify.
         let support = if config.as_server {
             ProtocolSupport::Full
         } else {

@@ -121,11 +121,11 @@ pub struct Behaviour<TStore> {
     /// Addresses learned for peers, whether or not they are in the routing
     /// table.
     ///
-    /// go keeps this in its peerstore and consults it when answering FIND_PEER
-    /// (`handlers.go:155`), which is how a peer that never joined the DHT still
-    /// has its addresses handed out. rust-libp2p only knows addresses for peers
-    /// in the routing table, so a NAT'd target that merely got reported during
-    /// a lookup was invisible to the inbound handler.
+    /// The inbound FIND_PEER handler answers from this cache, which is how a
+    /// peer that never joined the DHT still has its addresses handed out.
+    /// Relying only on addresses of peers in the routing table made a NAT'd
+    /// target that merely got reported during a lookup invisible to the
+    /// inbound handler.
     address_cache: FnvHashMap<PeerId, SmallVec<[Multiaddr; MAX_CACHED_ADDRS]>>,
 
     local_peer_id: PeerId,
@@ -140,39 +140,36 @@ pub struct Behaviour<TStore> {
     /// Tracks the status of the current bootstrap.
     bootstrap_status: bootstrap::Status,
 
-    /// go's `isBootsrapping`/`MarkAllPeersIrreplaceable` (`dht.go:592-634`).
+    /// Tracks the startup window during which newly added peers are
+    /// replaceable, and freezes them once it closes.
     ///
-    /// go marks the peers added during the startup window `replaceable`, then
-    /// freezes them: after `rtFreezeTimeout` (1 minute, `dht.go:49`) no entry
-    /// may be evicted by a newcomer again. Without the freeze this table keeps
-    /// replacing entries forever and grows far past the size go settles at
-    /// (104 vs 33 in the A/B bench), because every probe of every live peer
-    /// gets another lookup check.
+    /// Peers added during the startup window are marked replaceable, then
+    /// frozen: after one minute no entry may be evicted by a newcomer again.
+    /// Without the freeze this table keeps replacing entries forever and grows
+    /// far past the intended size (104 vs 33 in the A/B bench), because every
+    /// probe of every live peer gets another lookup check.
     ///
     /// The window opens when the table is empty and closes one minute after it
-    /// first became non-empty, which is `rtPeerLoop`'s `isBootsrapping`
-    /// transition (`dht.go:603-607`).
+    /// first became non-empty.
     bootstrap_window: BootstrapWindow,
 }
 
-/// go's replaceable-peer window (`dht.go:592-634`), see
-/// [`Behaviour::bootstrap_window`].
+/// The replaceable-peer startup window, see [`Behaviour::bootstrap_window`].
 #[derive(Debug, Clone)]
 struct BootstrapWindow {
-    /// go's `isBootsrapping` (`dht.go:595`).
+    /// Whether the node is currently bootstrapping.
     ///
-    /// Set when an add arrives while `RoutingTable.Size() == 0`
-    /// (`:603-607`), cleared when a refresh finishes (`:629-633`). Peers
-    /// admitted in between are passed `isReplaceable = true` and are the only
-    /// ones `MarkAllPeersIrreplaceable` needs to clear.
+    /// Set when an add arrives while the routing table is empty, cleared when
+    /// a refresh finishes. Peers admitted in between are passed
+    /// `is_replaceable = true` and are the only ones cleared when the freeze
+    /// fires.
     is_bootstrapping: bool,
-    /// go's `bootstrapCount` (`dht.go:594`), which starts the freeze timer
-    /// after the second finished refresh (`:623-628`).
+    /// Counts finished refreshes, which starts the freeze timer after the
+    /// second finished refresh.
     refreshes_finished: u32,
-    /// go's `bootstrapCount = 0; timerCh = nil` in the add arm (`dht.go:603-607`):
-    /// an add into an empty table starts a new bootstrap episode and cancels a
-    /// pending freeze timer. The counter lets the actor clear its own
-    /// `rtFreezeTimeout` deadline, which it cannot otherwise observe.
+    /// An add into an empty table starts a new bootstrap episode and cancels a
+    /// pending freeze timer. The counter lets the actor clear its own freeze
+    /// deadline, which it cannot otherwise observe.
     epoch: u32,
 }
 
@@ -190,27 +187,19 @@ impl BootstrapWindow {
         self.is_bootstrapping
     }
 
-    /// go's `if dht.routingTable.Size() == 0 { isBootsrapping = true;
-    /// bootstrapCount = 0; timerCh = nil }` (`dht.go:603-607`): the add that
-    /// fills an empty table opens the window, restarts the refresh count, and
-    /// cancels any pending freeze.
+    /// The add that fills an empty table opens the window, restarts the
+    /// refresh count, and cancels any pending freeze.
     fn on_empty_table_add(&mut self) {
         self.is_bootstrapping = true;
         self.refreshes_finished = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// go's `refreshFinishedCh` arm (`dht.go:623-633`):
+    /// Finishes a refresh: the counter advances, the freeze becomes due when
+    /// it reaches two, and the window closes.
     ///
-    /// ```go
-    /// bootstrapCount = bootstrapCount + 1
-    /// if bootstrapCount == 2 { timerCh = time.NewTimer(dht.rtFreezeTimeout).C }
-    /// old := isBootsrapping
-    /// isBootsrapping = false
-    /// if old { dht.requestRefresh() }
-    /// ```
-    ///
-    /// Returns `(was_bootstrapping, freeze_due)`.
+    /// Returns `(was_bootstrapping, freeze_due)`; the caller owns the
+    /// consequences — its freeze clock and the follow-up refresh request.
     fn on_refresh_finished(&mut self) -> (bool, bool) {
         self.refreshes_finished += 1;
         let freeze_due = self.refreshes_finished == 2;
@@ -220,16 +209,16 @@ impl BootstrapWindow {
     }
 }
 
-/// go's `GenRandPeerIDWithCPL` (`go-libp2p-kbucket util.go:69-93`), split out
-/// of [`Behaviour::gen_rand_peer_id`] so it can be exercised without a routing
+/// Generates a peer-ID preimage whose hash falls in the requested
+/// common-prefix-length bucket, split out of
+/// [`Behaviour::gen_rand_peer_id`] so it can be exercised without a routing
 /// table.
 ///
-/// `local` is the local key's SHA-256 image (go's `rt.local`). go picks the
-/// four preimage bytes out of `keyPrefixMap` (`bucket_prefixmap.go`), a
-/// 65 536-entry table generated by scanning a counter upward and recording the
-/// first suffix whose SHA-256 starts with each 16-bit prefix
-/// (`generate/main.go:30-43`). The table is vendored verbatim, so the same
-/// `(local, cpl, randPrefix)` produces byte-identical output to go.
+/// `local` is the local key's SHA-256 image. The preimage picks its four
+/// prefix bytes out of a 65 536-entry table indexed by the 16-bit hash prefix:
+/// each entry is the first counter suffix whose SHA-256 starts with that
+/// prefix. The same `(local, cpl, randPrefix)` therefore produces
+/// byte-identical output.
 pub fn gen_rand_peer_id_with_cpl(
     local: &[u8],
     cpl: usize,
@@ -241,17 +230,16 @@ pub fn gen_rand_peer_id_with_cpl(
         return None;
     }
     let local_prefix = u16::from_be_bytes([local[0], local[1]]);
-    // go: `localPrefix ^ (uint16(0x8000) >> cpl)` (`util.go:77`).
+    // Flip bit `cpl` of the local 16-bit prefix.
     let toggled = local_prefix ^ (0x8000u16 >> cpl);
-    // go: `mask := (^uint16(0)) << (16 - (cpl + 1))`, then
-    // `targetPrefix := (toggled & mask) | (randPrefix & ^mask)`
-    // (`util.go:85-86`).
+    // Keep the first `cpl` local bits, and fill the remaining bits up to bit
+    // 15 randomly.
     let mask = u16::MAX << (16 - (cpl + 1));
     let rand_prefix: u16 = rng.random();
     let target = (toggled & mask) | (rand_prefix & !mask);
 
-    // go: `key := keyPrefixMap[targetPrefix]; id := [32+2]byte{mh.SHA2_256, 32};
-    // binary.BigEndian.PutUint32(id[2:], key)` (`util.go:89-92`).
+    // The preimage begins with the SHA-256 multihash code and length; the
+    // table entry supplies the first four hash bytes.
     let key = crate::bucket_prefixmap::KEY_PREFIX_MAP[target as usize];
     let mut preimage = [0u8; 34];
     preimage[0] = 0x12;
@@ -413,11 +401,9 @@ impl Config {
     /// Sets the `β` parameter: how many of the closest live peers must have
     /// answered before an iterative lookup may terminate.
     ///
-    /// go-libp2p calls this `Resiliency` and defaults it to `3` on the Amino
-    /// DHT; a lookup stops as soon as the β closest live peers responded
-    /// (`query.go:isLookupTermination`). rust-libp2p has no such knob and
-    /// instead waits for `num_results` (k = 20) *successful* responses, which
-    /// is why its lookups take several times longer on the public DHT.
+    /// Defaults to `3`; a lookup stops as soon as the β closest live peers
+    /// responded. Waiting for `num_results` (k = 20) *successful* responses
+    /// instead would take several times longer on the public DHT.
     pub fn set_resiliency(&mut self, beta: NonZeroUsize) -> &mut Self {
         self.query_config.beta = beta;
         self
@@ -716,13 +702,9 @@ where
     /// Records an address in the behaviour's peerstore-equivalent without
     /// touching the routing table.
     ///
-    /// go's `peerstore.AddAddrs` is the one store the FIND_NODE/FIND_PEER and
-    /// GET_VALUE handlers read (`handlers.go:75`, `:155`), and it is written by
-    /// identify, by a successful dial, and by `maybeAddAddrs`. This behaviour
-    /// has no peerstore, so `address_cache` stands in for it — but only
-    /// `add_address` and `discovered` filled it, so an address learned from
-    /// identify (written to the wrapper's own peerstore) never reached the
-    /// inbound handlers. go's handlers answer with it, this one did not.
+    /// The inbound FIND_NODE/FIND_PEER and GET_VALUE handlers answer from
+    /// this cache. It is written by identify, by a successful dial, and by
+    /// peers discovered during lookups.
     pub fn cache_address(&mut self, peer: &PeerId, address: Multiaddr) {
         let address = address.clone().with_p2p(*peer).unwrap_or(address);
         let cached = self.address_cache.entry(*peer).or_default();
@@ -731,13 +713,12 @@ where
         }
     }
 
-    /// Drops every address cached for a peer, i.e. go's
-    /// `peerstore.ClearAddrs(peer)` (`pstoremem/peerstore.go:412-420`): the
-    /// peer's address slice is deleted and nothing else.
+    /// Drops every address cached for a peer: the peer's address slice is
+    /// deleted and nothing else.
     ///
-    /// f2p calls it before writing a single circuit address so no direct
-    /// address survives to shortcut the dial (`connect.go:55-56`). The wrapper
-    /// calls the same thing on its own peerstore map at the same moment.
+    /// Callers clear the cache before writing a single circuit address so no
+    /// direct address survives to shortcut the dial. The peerstore is cleared
+    /// at the same moment.
     pub fn clear_cached_addresses(&mut self, peer: &PeerId) {
         self.address_cache.remove(peer);
     }
@@ -758,9 +739,9 @@ where
     /// If the routing table has been updated as a result of this operation,
     /// a [`Event::RoutingUpdated`] event is emitted.
     pub fn add_address(&mut self, peer: &PeerId, address: Multiaddr) -> RoutingUpdate {
-        // go's peerstore holds every address it is told about, whether or not
-        // the peer makes it into the routing table; the inbound FIND_PEER
-        // handler answers from there. Mirror that here.
+        // The cache holds every address it is told about, whether or not the
+        // peer makes it into the routing table; the inbound FIND_PEER handler
+        // answers from there.
         let cached = self.address_cache.entry(*peer).or_default();
         if !cached.contains(&address) && cached.len() < MAX_CACHED_ADDRS {
             cached.push(address.clone());
@@ -770,23 +751,22 @@ where
             return RoutingUpdate::Failed;
         };
         let key = kbucket::Key::from(*peer);
-        // go's `addPeer` decides on the bucket's occupancy first and only then
-        // splits or evicts (`go-libp2p-kbucket table.go:200-305`):
+        // The bucket's occupancy is decided first and only then is the bucket
+        // split or an entry evicted:
         //
-        //   in_last_bucket   <=> `bucketID == len(rt.buckets)-1`    (`:249`)
-        //   bucket_occupancy <=> `bucket.len()` vs `rt.bucketsize`  (`:236`)
+        //   in_last_bucket   <=> the bucket index is the last one
+        //   bucket_occupancy <=> `bucket.len()` vs the configured bucket size
         //
         // Both are read before the `Entry` below borrows the table mutably.
-        // go's `rtPeerLoop` opens the replaceable window when an add arrives
-        // while `RoutingTable.Size() == 0` (`go-libp2p-kad-dht dht.go:603-607`).
+        // An add arriving while the table is empty opens the replaceable
+        // window.
         let in_last_bucket = self.kbuckets.peer_in_last_bucket(peer);
         let table_was_empty = self.kbuckets.count_all_entries() == 0;
         // `None` means the peer *is* the local node: `index_for` refuses the
-        // self distance. go's `TryAddPeer` has no such case — every caller
-        // filters self first (`query.go:468-470`, `dht.go:661-663`) — but a
-        // public `add_address` can be handed our own ID, and panicking there
-        // would turn a caller mistake into a crash. go's `RoutingUpdate` has no
-        // error, so report it the way it reports an unusable address.
+        // self distance. Normal callers filter self first, but a public
+        // `add_address` can be handed our own ID, and panicking there would
+        // turn a caller mistake into a crash. `RoutingUpdate` has no error
+        // variant, so report it the way an unusable address is reported.
         let Some((bucket_len, bucket_capacity)) = self.kbuckets.bucket_occupancy(peer) else {
             return RoutingUpdate::Failed;
         };
@@ -819,23 +799,22 @@ where
                 } else {
                     NodeStatus::Disconnected
                 };
-                // go's `rtPeerLoop` sets `isBootsrapping` when an add arrives
-                // while the table is **empty** (`dht.go:603-607`), and passes
-                // it straight to `TryAddPeer` (`:609`).
+                // An add arriving while the table is **empty** opens the
+                // bootstrap window.
                 if table_was_empty {
                     self.bootstrap_window.on_empty_table_add();
                 }
                 let replaceable = self.bootstrap_window.peers_replaceable();
-                // The `Entry` borrows the bucket; go's remaining checks may
+                // The `Entry` borrows the bucket; the remaining checks may
                 // restructure the whole table, so release it first.
                 drop(entry);
-                // go `table.go:236-247`: free slot → `pushFront`, done.
+                // Free slot -> `pushFront`, done.
                 if bucket_len < bucket_capacity {
                     return self.insert_new_peer(peer, addresses, status, replaceable);
                 }
-                // go `table.go:249-269`: the **last** bucket is split
-                // unconditionally (`nextBucket()` recurses until the new last
-                // bucket has room), then the peer is retried.
+                // The **last** bucket is split unconditionally (`nextBucket()`
+                // recurses until the new last bucket has room), then the peer
+                // is retried.
                 if in_last_bucket {
                     self.kbuckets.unfold_last_bucket();
                     if let Some((len, capacity)) = self.kbuckets.bucket_occupancy(peer)
@@ -844,8 +823,8 @@ where
                         return self.insert_new_peer(peer, addresses, status, replaceable);
                     }
                 }
-                // go `table.go:271-298`: replace a `replaceable` peer, else
-                // reject with `ErrPeerRejectedNoCapacity`.
+                // Replace a `replaceable` peer; otherwise the bucket is full
+                // and the peer is rejected.
                 match self.evict_replaceable(peer, addresses, status, replaceable) {
                     Some(update) => update,
                     None => {
@@ -861,9 +840,8 @@ where
         }
     }
 
-    /// go's `addPeer` insert into a bucket with a free slot
-    /// (`go-libp2p-kbucket table.go:236-247`), also used for the retry after
-    /// [`KBucketsTable::unfold_last_bucket`] (`:256-268`).
+    /// Inserts a peer into a bucket with a free slot, also used for the retry
+    /// after [`KBucketsTable::unfold_last_bucket`].
     fn insert_new_peer(
         &mut self,
         peer: &PeerId,
@@ -875,7 +853,7 @@ where
         match self.kbuckets.entry(&key) {
             Some(kbucket::Entry::Absent(entry)) => {
                 // The caller established that the bucket has room, so this is
-                // always `Inserted`; rust's pending alternative cannot trigger.
+                // always `Inserted`; a pending result cannot trigger.
                 match entry.insert(addresses.clone(), status, replaceable) {
                     kbucket::InsertResult::Inserted => {
                         self.bootstrap_on_low_peers();
@@ -901,25 +879,14 @@ where
         }
     }
 
-    /// go's replaceable-peer eviction in `addPeer`
-    /// (`go-libp2p-kbucket table.go:271-298`):
+    /// Replaces a replaceable peer in a full bucket.
     ///
-    /// ```go
-    /// replaceablePeer := bucket.min(func(p1, p2 *PeerInfo) bool { return p1.replaceable })
-    /// if replaceablePeer != nil && replaceablePeer.replaceable {
-    ///     bucket.pushFront(newPeer)              // ignores the bucket's size
-    ///     rt.PeerAdded(p)
-    ///     rt.removePeer(replaceablePeer.Id)
-    ///     return true, nil
-    /// }
-    /// ```
-    ///
-    /// The new peer is inserted **before** the old one is removed, so a
-    /// bucket_size of 1 does not momentarily empty the bucket. The newcomer
-    /// keeps go's `isReplaceable` flag, so it can itself be evicted later in
-    /// the same bootstrap window. go's `min` with that comparator returns any
-    /// replaceable peer ("it doesn't matter which peer we evict", `:273-274`),
-    /// which is what [`KBucketsTable::replaceable_in_bucket_of`] does.
+    /// The new peer is inserted **before** the old one is removed, so a bucket
+    /// size of 1 does not momentarily empty the bucket. The newcomer keeps the
+    /// `replaceable` flag, so it can itself be evicted later in the same
+    /// bootstrap window. Any replaceable peer is eligible for eviction; it does
+    /// not matter which one is chosen, which is what
+    /// [`KBucketsTable::replaceable_in_bucket_of`] does.
     fn evict_replaceable(
         &mut self,
         peer: &PeerId,
@@ -930,8 +897,8 @@ where
         let key = kbucket::Key::from(*peer);
         let victim = self.kbuckets.replaceable_in_bucket_of(peer)?;
 
-        // go inserts first (`table.go:282-292`), then removes the victim
-        // (`:296`); the bucket ends at its normal size.
+        // Insert first, then remove the victim; the bucket ends at its normal
+        // size.
         if !self
             .kbuckets
             .push_front_over_capacity(&key, addresses.clone(), status, replaceable)
@@ -1008,15 +975,15 @@ where
             kbucket::Entry::Pending(entry, _) => Some(entry.remove()),
             kbucket::Entry::Absent(..) => None,
         };
-        // go's `removePeer` drops trailing empty buckets after a real bucket
-        // removal (`table.go:383-398`), which shrinks the table for later
-        // inserts. A pending entry never occupied a bucket there.
+        // Drop trailing empty buckets after a real bucket removal, which
+        // shrinks the table for later inserts. A pending entry never occupied
+        // a bucket.
         if in_bucket {
             self.kbuckets.compact_buckets();
         }
-        // go's `removePeer` calls `rt.PeerRemoved(p)` only when the peer was
-        // really there (`table.go:379-404`), and the wrapper needs the same
-        // signal to release the connmgr protect/tag it took in `PeerAdded`.
+        // Emit `PeerRemoved` only when the peer was really there; the caller
+        // needs the same signal to release the connmgr protect/tag it took on
+        // insertion.
         if removed.is_some() {
             self.queued_events
                 .push_back(ToSwarm::GenerateEvent(Event::PeerRemoved { peer: *peer }));
@@ -1037,40 +1004,35 @@ where
         self.kbuckets.iter().filter(|b| !b.is_empty())
     }
 
-    /// go's `RoutingTable.GenRandPeerID(cpl)`
-    /// (`go-libp2p-kbucket table_refresh.go:39-42`), i.e.
-    /// `GenRandPeerIDWithCPL(rt.local, cpl)` (`util.go:69-93`). This is the key
-    /// go's refresh manager generates for every per-CPL lookup
-    /// (`go-libp2p-kad-dht dht.go:425-428`).
+    /// Generates a new peer-ID preimage whose hash shares the requested
+    /// common prefix length with the local key.
+    ///
+    /// This is the key the refresh manager generates for every per-CPL lookup.
     ///
     /// Both peers hash the query key with SHA-256 (`ConvertKey`). Return a
     /// preimage whose hash falls in the requested CPL bucket. Passing the
     /// target hash itself would hash it again and lose the chosen prefix.
     ///
-    /// go emits `[0x12, 0x20, <4-byte prefix key>, 0 …]` where the key comes
-    /// from a 65 536-entry precomputed table (`bucket_prefixmap.go`) whose
-    /// SHA-256 starts with the target 16-bit prefix. This searches for such a
-    /// preimage on demand; the 256 KiB table exists only to skip that search.
+    /// The preimage is `[0x12, 0x20, <4-byte prefix key>, 0 …]`, where the
+    /// prefix key comes from a 65 536-entry table indexed by the target 16-bit
+    /// prefix. The table is precomputed: scanning a counter upward and
+    /// recording the first suffix whose SHA-256 starts with each 16-bit prefix
+    /// avoids an on-demand search.
     ///
-    /// The prefix is go's arithmetic verbatim: the first `cpl` bits are the
-    /// local key's, bit `cpl` is flipped, the remaining bits up to bit 15 are
-    /// random (`util.go:73-86`). `cpl` is capped at
-    /// `PeerIDPreimageMaxCpl = 15` because the table covers 16 bits
-    /// (`util.go:20-22`, `:69-72`).
+    /// The first `cpl` bits come from the local key, bit `cpl` is flipped, and
+    /// the remaining bits up to bit 15 are random. `cpl` is capped at
+    /// `MAX_CPL_FOR_REFRESH = 15` because the prefix field is 16 bits wide.
     pub fn gen_rand_peer_id(&self, cpl: usize, rng: impl rand::Rng) -> Option<Vec<u8>> {
         gen_rand_peer_id_with_cpl(self.kbuckets.local_key().hashed_bytes(), cpl, rng)
     }
 
-    /// go's `RoutingTable.maxCommonPrefix()` (`go-libp2p-kbucket table.go:568-578`):
-    /// the largest CPL any routing-table peer shares with the local key. The
-    /// refresh pass clamps it to `PeerIDPreimageMaxCpl`
-    /// (`table_refresh.go:16-30`).
+    /// The largest CPL any routing-table peer shares with the local key. The
+    /// refresh pass clamps it to `MAX_CPL_FOR_REFRESH`.
     pub fn max_common_prefix(&self) -> usize {
         self.kbuckets.max_common_prefix()
     }
 
-    /// go's `RoutingTable.NPeersForCpl` (`go-libp2p-kbucket table.go:103-121`):
-    /// how many peers the table holds at exactly `cpl`.
+    /// How many peers the table holds at exactly `cpl`.
     pub fn n_peers_for_cpl(&self, cpl: usize) -> usize {
         self.kbuckets.n_peers_for_cpl(cpl)
     }
@@ -1099,16 +1061,15 @@ where
         self.get_closest_peers_inner(key, K_VALUE)
     }
 
-    /// [`Behaviour::get_closest_peers`], returning go's **`bucketSize`** results.
+    /// [`Behaviour::get_closest_peers`], returning **`bucket_size`** results.
     ///
-    /// go's `constructLookupResult` takes the top `bucketSize` peers in the
-    /// live states (`query.go:256-259`), so the configured K decides both the
-    /// seed count and the result size. rust's `K_VALUE` is a compile-time 20;
-    /// on a profile whose K is smaller — f2p's private network uses 10 — the
-    /// plain `get_closest_peers` would return twice as many peers as go.
+    /// A lookup takes the top `bucket_size` peers in the live states, so the
+    /// configured K decides both the seed count and the result size. `K_VALUE`
+    /// is a compile-time 20; on a profile whose K is smaller — f2p's private
+    /// network uses 10 — plain `get_closest_peers` would return twice as many
+    /// peers as intended.
     ///
-    /// This is what the per-CPL refresh and `queryForSelf` use, since
-    /// `GetClosestPeers` is exactly what `doRefresh` runs.
+    /// This is what the per-CPL refresh and self lookup use.
     pub fn get_closest_peers_k<K>(&mut self, key: K) -> QueryId
     where
         K: Into<kbucket::Key<K>> + Into<Vec<u8>> + Clone,
@@ -1146,35 +1107,29 @@ where
             step: ProgressStep::first(),
             num_results,
         };
-        // go's `runQuery` seeds the iterative lookup with
-        // **`NearestPeers(targetKadID, bucketSize)`** — the K closest peers,
-        // not the whole table (`go-libp2p-kad-dht query.go:177-179`):
-        //
-        //   seedPeers := dht.routingTable.NearestPeers(targetKadID, dht.bucketSize)
-        //   if len(seedPeers) == 0 { return nil, nil, kb.ErrLookupFailure }
-        //
-        // Handing the iterator every peer in the table instead makes every
-        // lookup a candidate for dialling the entire table: with 70 peers in
-        // the table the bench showed 140+ connections where go had 40.
+        // The iterative lookup is seeded with the K closest peers, not the
+        // whole table. Handing the iterator every peer in the table instead
+        // makes every lookup a candidate for dialling the entire table: with
+        // 70 peers in the table the bench showed 140+ connections against 40
+        // expected.
         let seed_count = self.kbuckets.bucket_size();
         let peer_keys: Vec<kbucket::Key<PeerId>> = self.kbuckets.nearest_peers(&target, seed_count);
         self.queries.add_iter_closest(target, peer_keys, info)
     }
 
-    /// go's `MarkAllPeersIrreplaceable` (`go-libp2p-kbucket table.go:307-320`),
-    /// driven from the DHT's `rtFreezeTimeout` timer
-    /// (`go-libp2p-kad-dht dht.go:600-601`, `:623-633`).
+    /// Freezes every current routing-table entry so it can no longer be
+    /// evicted by a newcomer, driven from the DHT's freeze timer.
     pub fn mark_all_peers_irreplaceable(&mut self) {
         self.kbuckets.mark_all_irreplaceable();
     }
 
-    /// Report that a refresh lookup finished, advancing go's bootstrap counter.
+    /// Report that a refresh lookup finished, advancing the bootstrap counter.
     ///
-    /// go's `rtPeerLoop` (`dht.go:623-633`) does three things when
-    /// `refreshFinishedCh` fires: the counter advances; the timer starts once
-    /// it hits two; and if the node was still bootstrapping, it immediately
-    /// calls `requestRefresh()` again — the bootstrap episode is not over until
-    /// a refresh finishes while `isBootsrapping` is already false.
+    /// When a refresh finishes, three things happen: the counter advances;
+    /// the freeze timer starts once it hits two; and if the node was still
+    /// bootstrapping, the caller should immediately request another refresh —
+    /// the bootstrap episode is not over until a refresh finishes while the
+    /// bootstrap flag is already false.
     ///
     /// Returns `(was_bootstrapping, freeze_due)` so the caller can own both
     /// consequences: its own freeze clock, and the follow-up refresh request.
@@ -1183,8 +1138,8 @@ where
     }
 
     /// The current bootstrap episode's epoch, bumped every time an add lands
-    /// while the table is empty (`dht.go:603-607`). The caller compares it to
-    /// cancel a pending freeze timer, which go does with `timerCh = nil`.
+    /// while the table is empty. The caller compares it to cancel a pending
+    /// freeze timer.
     pub fn bootstrap_epoch(&self) -> u32 {
         self.bootstrap_window.epoch
     }
@@ -1196,26 +1151,23 @@ where
     }
 
 
-    /// whether a peer could enter the routing table at all.
+    /// Whether a peer could enter the routing table at all.
     ///
-    /// `peerFound` returns early when this is false (`dht.go:646-650`), so a
-    /// peer already in the table — or whose bucket is full of irreplaceable
-    /// peers — never costs a lookup check. Without the gate the wrapper would
-    /// probe every identified peer on every identify event.
+    /// A peer already in the table — or whose bucket is full of irreplaceable
+    /// peers — never costs a lookup check. Without this gate the behaviour
+    /// would probe every identified peer on every identify event.
     ///
-    /// go's rule is: absent and the bucket has room → useful; absent and the
-    /// bucket is full → useful only if some entry is `replaceable`
-    /// (`table.go:141-148`). go marks entries replaceable during its bootstrap
-    /// window and then freezes them forever (`rtPeerLoop`, `dht.go:593-634`).
-    /// This mirrors that: a full bucket accepts a newcomer only inside the
-    /// one-minute window that opens once the table first holds an entry. A
-    /// present or pending entry is never useful, matching go's
-    /// `bucket.getPeer(p) != nil` check (`table.go:131-134`).
+    /// The rule is: absent and the bucket has room -> useful; absent and the
+    /// bucket is full -> useful only if some entry is `replaceable`. Entries
+    /// are marked replaceable during the bootstrap window and then frozen
+    /// forever. A full bucket accepts a newcomer only inside the one-minute
+    /// window that opens once the table first holds an entry. A present or
+    /// pending entry is never useful.
     ///
     /// The window is what bounds the table. Without it every probe of every
     /// live peer admits another lookup check, and the table grows far past the
-    /// size go settles at — 104 entries against go's 33 in the A/B bench, with
-    /// a matching connection-count gap.
+    /// intended size — 104 entries against 33 in the A/B bench, with a matching
+    /// connection-count gap.
     pub fn useful_new_peer(&mut self, peer: &PeerId) -> bool {
         let key = kbucket::Key::from(*peer);
         // The local key has no bucket; it can never be added.
@@ -1225,23 +1177,22 @@ where
         match self.kbuckets.entry(&key) {
             Some(kbucket::Entry::Present(..)) | Some(kbucket::Entry::Pending(..)) => false,
             Some(kbucket::Entry::Absent(_)) => {
-                // go's `UsefulNewPeer`, in its own order
-                // (`go-libp2p-kbucket table.go:136-165`):
+                // Whether a new peer is useful, in order:
                 //
-                // 1. the bucket has a free slot                  → useful
-                // 2. it is full but holds a `replaceable` peer    → useful
+                // 1. the bucket has a free slot                  -> useful
+                // 2. it is full but holds a `replaceable` peer   -> useful
                 // 3. it is the **last** bucket and the newcomer's
-                //    CPL differs from an existing peer's          → useful
-                // 4. otherwise                                    → rejected
+                //    CPL differs from an existing peer's         -> useful
+                // 4. otherwise                                   -> rejected
                 //
                 // Replaceability belongs to each entry. A peer can remain
-                // replaceable after bootstrapping ends, so rule 2 checks
-                // the flags in this bucket rather than a table-wide timer.
+                // replaceable after bootstrapping ends, so rule 2 checks the
+                // flags in this bucket rather than a table-wide timer.
                 //
                 // Rule 3 is what bounds the table. A last bucket whose peers
                 // all share the newcomer's CPL cannot be split usefully —
-                // splitting moves every one of them wholesale — so go drops the
-                // newcomer.
+                // splitting moves every one of them wholesale — so the
+                // newcomer is dropped.
                 if entries < capacity {
                     return true;
                 }
@@ -1256,35 +1207,28 @@ where
 
     /// The configured bucket size (K).
     ///
-    /// go's `peerFound` rule compares the routing table's size against it
-    /// (`dht.go:418`), so the wrapper needs the number the table was built
-    /// with rather than the compile-time `K_VALUE`.
+    /// The usefulness check compares the routing table's size against this,
+    /// so callers need the number the table was built with rather than the
+    /// compile-time `K_VALUE`.
     pub fn bucket_size(&self) -> usize {
         self.kbuckets.bucket_size()
     }
 
-    /// go's `lookupCheck` (`dht.go:410-422`): a single FIND_NODE request to
-    /// `peer`, asking for `peer`'s own closest peers.
+    /// A single FIND_NODE request to `peer`, asking for `peer`'s own closest
+    /// peers.
     ///
     /// The result arrives as [`Event::OutboundQueryProgressed`] with
-    /// [`QueryResult::LookupCheck`]. The caller applies go's acceptance rule,
+    /// [`QueryResult::LookupCheck`]. The caller applies the acceptance rule,
     /// which needs both the request outcome and the routing table's bucket
-    /// size:
+    /// size: the check fails if the request succeeded, returned no closer
+    /// peers, and the routing table holds at least `bucket_size` entries.
     ///
-    /// ```go
-    /// if err == nil && len(peerids) == 0 && dht.routingTable.Size() >= dht.bucketSize {
-    ///     return fmt.Errorf("peer %s failed to return its closest peers", p)
-    /// }
-    /// ```
+    /// A fixed set of one peer is the right shape here: one RPC to `peer`,
+    /// with no iteration, no follow-up and no insertion into the routing
+    /// table.
     ///
-    /// A fixed set of one peer is exactly go's shape here: `GetClosestPeers`
-    /// via the protocol messenger is one RPC to `p`, with no iteration, no
-    /// follow-up and no insertion into the routing table (`queryPeer` is what
-    /// calls `validPeerFound`, and this path never goes through it).
-    ///
-    /// The query timeout is the one passed in — go's `lookupCheckTimeout`,
-    /// which is `RoutingTable.RefreshQueryTimeout`
-    /// (10 s, `internal/config/config.go:160`) — not the pool-wide 60 s.
+    /// The query timeout is the one passed in (10 s in the refresh path), not
+    /// the pool-wide 60 s.
     pub fn lookup_check(
         &mut self,
         peer: PeerId,
@@ -1298,7 +1242,7 @@ where
         let id = self.queries.add_fixed_with_timeout([peer], info, timeout);
         // The probe runs against a peer that is not in the routing table yet —
         // that is the point of the check — so the dial needs the addresses the
-        // caller knows. go's `SendRequest` dials from the peerstore.
+        // caller knows.
         self.queries.set_query_addrs(id, peer, addrs);
         id
     }
@@ -1316,31 +1260,17 @@ where
     /// Finds the closest peers to a `key` in the context of a request by the `source` peer, such
     /// that the `source` peer is never included in the result.
     ///
-    /// Takes peers from local routing table only. Only returns number of peers equal to configured
-    /// replication factor.
+    /// Takes peers from local routing table only. Only returns up to the
+    /// configured bucket size (K) peers.
     ///
-    /// This is go's `closestPeersToQuery` (`go-libp2p-kad-dht dht.go:737-765`):
+    /// The lookup asks for `count + 1` peers so that dropping the requester
+    /// still leaves `count` peers. Asking for exactly `count` and then
+    /// filtering returns `count - 1` whenever the requester is among them.
     ///
-    /// ```go
-    /// closestPeers := dht.routingTable.NearestPeers(kb.ConvertKey(string(pmes.GetKey())), count+1)
-    /// ...
-    /// for _, p := range closestPeers {
-    ///     if p == dht.self { continue }
-    ///     if p == from { continue }
-    ///     filtered = append(filtered, p)
-    ///     if len(filtered) >= count { break }
-    /// }
-    /// ```
-    ///
-    /// The `count+1` matters: it asks for one extra so that dropping the
-    /// requester still leaves `count` peers. Asking for exactly `count` and
-    /// then filtering returns `count-1` whenever the requester is among them.
-    ///
-    /// `count` is go's `bucketSize`, the K parameter, not the record
-    /// replication factor. rust's `replication_factor` happens to default to
-    /// `K_VALUE`, but it is a separate configurable knob and f2p's private
-    /// profile sets K = 10 — so reading it here would answer with 20 peers
-    /// where go answers with 10.
+    /// `count` is the configured `bucket_size` (K), not the record
+    /// replication factor. `replication_factor` happens to default to
+    /// `K_VALUE`, but it is a separate configurable knob; a profile with
+    /// K = 10 would otherwise answer with 20 peers.
     pub fn find_closest_local_peers<'a, K: Clone>(
         &'a mut self,
         key: &'a kbucket::Key<K>,
@@ -1360,9 +1290,9 @@ where
     /// All addresses known for `peer`, from the routing table or from peers
     /// that answered earlier lookups.
     ///
-    /// go reads this from its peerstore, which holds every address any source
-    /// ever reported. This behaviour has no peerstore, so it keeps the same
-    /// data in `address_cache`, filled in `discovered` and `add_address`.
+    /// The cache holds every address any source ever reported; this behaviour
+    /// has no separate peerstore, so the same data lives in `address_cache`,
+    /// filled in `discovered` and `add_address`.
     fn address_of(&mut self, peer: &PeerId) -> Vec<Multiaddr> {
         let mut addrs: Vec<Multiaddr> = self
             .address_cache
@@ -1817,17 +1747,16 @@ where
     {
         let local_id = *self.kbuckets.local_key().preimage();
         let others_iter = peers.clone().filter(|p| p.node_id != local_id);
-        // go: `q.dht.validPeerFound(p)` runs as soon as a peer answers a query
-        // (`query.go:451`); it is the only thing that grows a fresh node's
-        // routing table beyond its seeds. Collect the responder's addresses
-        // first so the borrow of `self.queries` below does not overlap with the
-        // routing-table insertion.
+        // A peer is considered found as soon as it answers a query; this is
+        // the only thing that grows a fresh node's routing table beyond its
+        // seeds. Collect the responder's addresses first so the borrow of
+        // `self.queries` below does not overlap with the routing-table
+        // insertion.
         //
         // The lookup check is the one query that must **not** insert its
-        // responder: go's `lookupCheck` goes through
-        // `protoMessenger.GetClosestPeers`, never `queryPeer`, so the only
-        // thing that can admit the probed peer is the caller's own
-        // `validPeerFound` after the answer passes (`dht.go:669-687`).
+        // responder: the responder is probed without using the normal
+        // query-peer path, so the only thing that can admit it is the caller's
+        // own validation after the answer passes.
         let is_lookup_check = self
             .queries
             .get_mut(query_id)
@@ -1844,22 +1773,16 @@ where
         }
         if let Some(query) = self.queries.get_mut(query_id) {
             tracing::trace!(peer=%source, query=?query_id, "Request to peer in query succeeded");
-            // go reports `len(peerids)` straight from the response
-            // (`pb/protocol_messenger.go:168-169`). The lookup check needs that
-            // number, and it must be counted before `others_iter` filters the
-            // local peer out.
+            // The response's closer-peer count is reported straight from the
+            // payload. The lookup check needs that number, and it must be
+            // counted before `others_iter` filters the local peer out.
             if let QueryInfo::LookupCheck { closer_peers, .. } = &mut query.info {
                 *closer_peers = peers.clone().count();
             }
-            // go caps how many closer peers one response may contribute:
-            //
-            //   if maxCloserPeers := 2 * q.dht.bucketSize; len(newPeers) > maxCloserPeers {
-            //       newPeers = newPeers[:maxCloserPeers]
-            //   }
-            //
-            // (`query.go:453-459`). Without it a single chatty responder can
-            // hand the iterator hundreds of candidates, every one of which costs
-            // a peerstore write and, when it is closer than what we know, a dial.
+            // Cap how many closer peers one response may contribute at
+            // `2 * bucket_size`. Without it a single chatty responder can hand
+            // the iterator hundreds of candidates, every one of which costs a
+            // peerstore write and, when it is closer than what we know, a dial.
             let max_closer_peers = 2 * self.kbuckets.bucket_size();
             for peer in others_iter.clone().take(max_closer_peers) {
                 tracing::trace!(
@@ -1868,12 +1791,12 @@ where
                     query=?query_id,
                     "Peer reported by source in query"
                 );
-                // go accumulates: `maybeAddAddrs` merges each response's
-                // addresses into the peerstore (`query.go:490`), so a peer
-                // reported by ten routers ends up with the union of what all
-                // ten knew. rust's stock code overwrites, keeping only the
-                // last responder's view — which is why a freshly found peer
-                // used to come back with a single address.
+                // Addresses are accumulated: each response's addresses are
+                // merged into the peerstore-equivalent, so a peer reported by
+                // ten routers ends up with the union of what all ten knew.
+                // Overwriting would keep only the last responder's view —
+                // which is why a freshly found peer came back with a single
+                // address.
                 let entry = query.peers.addresses.entry(peer.node_id).or_default();
                 for addr in &peer.multiaddrs {
                     if !entry.contains(addr) {
@@ -1899,14 +1822,12 @@ where
         }
     }
 
-    /// Collects the provider records for `key`, as `handleGetProviders` does
-    /// (`go-libp2p-kad-dht handlers.go:177-218`).
+    /// Collects the provider records for `key` for a GET_PROVIDERS answer.
     ///
-    /// go appends **every** stored provider — the requester included — until
-    /// the serialized message would exceed `network.MessageSizeMax`
-    /// (`appendFittingProviderPeers`, `:227-237`), rather than capping the list
-    /// at K. A peer comparing provider sets therefore sees the same records
-    /// whichever node it asks.
+    /// Every stored provider — the requester included — is appended until the
+    /// serialized message would exceed the 4 MB message size limit, rather
+    /// than capping the list at K. A peer comparing provider sets therefore
+    /// sees the same records whichever node it asks.
     fn provider_peers(&mut self, key: &record::Key) -> Vec<KadPeer> {
         let mut peers = Vec::new();
         for p in self.store.providers(key) {
@@ -1958,24 +1879,20 @@ where
         peers
     }
 
-    /// go's `appendFittingProviderPeers` (`handlers.go:227-237`): drop from the
-    /// tail until the encoded message fits `network.MessageSizeMax` (4 MB,
-    /// `core/network/network.go:23`).
+    /// Drops from the tail until the encoded message fits the 4 MB message
+    /// size limit.
     ///
-    /// go tracks the running size incrementally as
-    /// `proto.Size(resp) + Σ(tag + SizeBytes(Size(rec)))`, where the repeated
-    /// embedded-message tag for field 9 is one byte (`protowire.SizeTag(9)`).
-    /// `prost::Message::encoded_len` is additive the same way — every field
-    /// contributes `tag + len`, with the repeated form adding `tag + SizeBytes`
-    /// per element — so encoding a candidate message once and appending records
-    /// in order reproduces go's budget exactly.
+    /// The encoded size grows as `tag + len` for each field, with the repeated
+    /// embedded-message field for providers adding `tag + size_bytes(len)` per
+    /// element. Encoding a candidate message once and appending records in
+    /// order tracks the same budget exactly.
     fn fit_provider_peers(
         closer_peers: &[KadPeer],
         provider_peers: Vec<KadPeer>,
     ) -> Vec<KadPeer> {
         use prost::Message as _;
-        // `network.MessageSizeMax` (`core/network/network.go:23`), the same
-        // budget `protocol.rs` applies to inbound packets.
+        // The same maximum packet size `protocol.rs` applies to inbound
+        // packets.
         const MAX_PACKET_SIZE: usize = crate::protocol::DEFAULT_MAX_PACKET_SIZE;
         let build = |providers: &[KadPeer]| crate::proto::Message {
             closer_peers: closer_peers.iter().cloned().map(Into::into).collect(),
@@ -2341,8 +2258,7 @@ where
             QueryInfo::LookupCheck { closer_peers, .. } => {
                 // A fixed-peer query also *finishes* when the request failed:
                 // `on_failure` parks the peer, `next` then reports `Finished`.
-                // go distinguishes the two (`err != nil` rejects outright,
-                // `dht.go:418-421`), and so must this: without the success
+                // The two outcomes must be distinguished: without the success
                 // count a failed request would look like an answer with zero
                 // peers and only be rejected once the table is full.
                 let result = if q.stats.num_successes() > 0 {
@@ -2480,11 +2396,10 @@ where
 
             QueryInfo::GetClosestPeers { key, mut step, .. } => {
                 step.last = true;
-                // go's follow-up phase only dials peers that did not answer
-                // (`query.go:115-120`). Report the answered set on the timeout
-                // payload too, otherwise the wrapper cannot tell a peer that
-                // already replied from one that never did and re-dials all of
-                // them.
+                // The follow-up phase only dials peers that did not answer.
+                // Report the answered set on the timeout payload too,
+                // otherwise the caller cannot tell a peer that already replied
+                // from one that never did and re-dials all of them.
                 let queried: Vec<PeerId> = query.peers.succeeded_iter().collect();
                 let waiting: Vec<PeerId> = query.peers.waiting_iter().collect();
                 Some(Event::OutboundQueryProgressed {
@@ -2503,10 +2418,9 @@ where
             QueryInfo::LookupCheck { .. } => Some(Event::OutboundQueryProgressed {
                 id: query_id,
                 stats: query.stats,
-                // go's `lookupCheck` returns the request error as-is
-                // (`dht.go:421`), and a timed-out request is an error. The peer
-                // is rejected either way, so the distinction does not reach the
-                // caller's rule.
+                // The lookup check returns the request error as-is, and a
+                // timed-out request is an error. The peer is rejected either
+                // way, so the distinction does not reach the caller's rule.
                 result: QueryResult::LookupCheck(LookupCheckResult::Failed),
                 step: ProgressStep::first_and_last(),
             }),
@@ -2591,12 +2505,9 @@ where
         request_id: RequestId,
         mut record: Record,
     ) {
-        // go's `handlePutValue` calls `valueStore.Put` (`handlers.go:119-122`),
-        // whose first act is `validator.Validate(key, rec.GetValue())`
-        // (`records/value_store.go:132-134`). An error resets the stream
-        // (`dht_net.go:36-158`). The default validator rejects any namespace
-        // other than `pk`/`ipns` with `ErrInvalidRecordType`
-        // (`go-libp2p-record validator.go:53-60`).
+        // Putting a value validates it before storing, and a validation error
+        // resets the stream. The default validator rejects any namespace other
+        // than `pk`/`ipns`.
         if let Err(e) = crate::records::validators::validate(&record.key.to_vec(), &record.value) {
             tracing::debug!(?record.key, error = %e, "rejecting PUT_VALUE: validator failed");
             self.queued_events.push_back(ToSwarm::NotifyHandler {
@@ -2900,11 +2811,10 @@ where
                 for query in self.queries.iter_mut() {
                     query.on_failure(&peer_id);
                 }
-                // go's `queryPeer` removes a peer from the routing table when
-                // the dial fails, unless the failure is our own context being
-                // cancelled (`query.go:428-435` → `peerStoppedDHT`,
-                // `dht.go:706-711`). Without it a dead peer stays in the table
-                // until the next refresh's liveness check.
+                // A peer is removed from the routing table when the dial
+                // fails, unless the failure is our own context being
+                // cancelled. Without it a dead peer stays in the table until
+                // the next refresh's liveness check.
                 //
                 // A lookup check is excluded for the same reason as in
                 // `QueryError`: its responder is not in the table yet.
@@ -3061,9 +2971,8 @@ where
             }
         }
 
-        // go dials from the peerstore, which is global to the node and survives
-        // across the phases of a multi-phase query (`internal/net`
-        // `message_manager.go` reads `dht.peerstore`). rust's second phase
+        // A message sender dials from the node-global peerstore, which
+        // survives across the phases of a multi-phase query. The second phase
         // (`QueryPool::continue_fixed`) starts a *new* `Query` whose
         // `peers.addresses` map is empty, and a peer that was only *heard* in
         // phase 1 was never dialled, so it is in no bucket either. Both lookup
@@ -3117,32 +3026,25 @@ where
                     .find_closest_local_peers(&kbucket::Key::new(key.clone()), &source)
                     .collect::<Vec<_>>();
 
-                // go's `handleFindPeer` (`handlers.go:134-166`) prepends the
-                // requested peer itself, from the peerstore, with its
-                // addresses:
-                //
-                //   if len(closest) == 0 || closest[0] != targetPid {
-                //       closest = append([]peer.ID{targetPid}, closest...)
-                //   }
+                // Inbound FIND_NODE prepends the requested peer itself, from
+                // the address cache, with its addresses.
                 //
                 // The IPFS Kademlia spec carves this out specifically for
                 // FIND_PEER: the target must be returned even when it is not a
                 // DHT server, is the requester, or is ourselves. That is how a
                 // peer that never joined the DHT still gets its addresses
-                // distributed — the f2p case, where the mobile node is NAT'd
-                // and only reachable through routers that happen to hold its
-                // addresses.
+                // distributed — e.g. a mobile node that is NAT'd and only
+                // reachable through routers that happen to hold its addresses.
                 //
-                // rust's `find_closest_local_peers` only reads the routing
-                // table and never includes the target, so a requester is told
-                // about every peer except the one it asked for.
+                // `find_closest_local_peers` only reads the routing table and
+                // never includes the target, so without this a requester is
+                // told about every peer except the one it asked for.
                 if key.len() > 1
                     && let Ok(target) = PeerId::from_bytes(&key)
                     && closer_peers.first().map(|p| p.node_id) != Some(target)
                 {
-                    // go inserts the target even when the peerstore has no
-                    // addresses for it (`handlers.go:151-153`); the filter
-                    // right below then drops it again.
+                    // The target is inserted even when no addresses are known
+                    // for it; the filter right below then drops it again.
                     let addrs = self.address_of(&target);
                     closer_peers.insert(
                         0,
@@ -3156,17 +3058,15 @@ where
                             },
                         },
                     );
-                    // go does not re-truncate after the prepend
-                    // (`handlers.go:151-164`): `closestPeersToQuery`
-                    // already capped the list at `bucketSize`, and the
-                    // prepended target makes it `bucketSize + 1`. A
-                    // `truncate(K_VALUE)` here would drop a legitimate
-                    // entry whenever K is configured below the rust
-                    // default of 20 — f2p's private profile uses K = 10.
+                    // Do not re-truncate after the prepend:
+                    // `find_closest_local_peers` already capped the list at
+                    // `bucket_size`, and the prepended target makes it
+                    // `bucket_size + 1`. A `truncate(K_VALUE)` here would drop
+                    // a legitimate entry whenever K is configured below 20 —
+                    // f2p's private profile uses K = 10.
                 }
-                // go keeps only peers with at least one address
-                // (`handlers.go:157-162`): a routing-table entry whose address
-                // list is empty is not a usable answer.
+                // Keep only peers with at least one address: a routing-table
+                // entry whose address list is empty is not a usable answer.
                 closer_peers.retain(|p| !p.multiaddrs.is_empty());
 
                 self.queued_events
@@ -3194,9 +3094,9 @@ where
             }
 
             HandlerEvent::GetProvidersReq { key, request_id } => {
-                // go computes `proto.Size(resp)` **after** filling the closest
-                // DHT servers, so their serialized size comes out of the
-                // provider-record budget (`handlers.go:187-215`).
+                // The response size budget accounts for the closest DHT
+                // servers before filling provider records, so their serialized
+                // size comes out of the provider-record budget.
                 let closer_peers = self
                     .find_closest_local_peers(&kbucket::Key::new(key.clone()), &source)
                     .collect::<Vec<_>>();
@@ -3267,25 +3167,11 @@ where
                     "Request to peer in query failed with {:?}",
                     error
                 );
-                // go's `queryPeer` removes a peer from the routing table when
-                // it cannot answer, unless the failure is just our own context
-                // being cancelled:
-                //
-                //   if err := q.dht.dialPeer(dialCtx, p); err != nil {
-                //       if dialCtx.Err() == nil { q.dht.peerStoppedDHT(p) }
-                //       ...
-                //   }
-                //   newPeers, err := q.queryFn(queryCtx, p)
-                //   if err != nil {
-                //       if queryCtx.Err() == nil { q.dht.peerStoppedDHT(p) }
-                //       ...
-                //   }
-                //
-                // (`query.go:428-446`). `peerStoppedDHT` is `RemovePeer`
-                // (`dht.go:706-711`) plus the connmgr release. A peer that
-                // stops answering does not belong in the table, and without
-                // this it stays there until a refresh's liveness check evicts
-                // it.
+                // A peer is removed from the routing table when it cannot
+                // answer, unless the failure is just our own context being
+                // cancelled. A peer that stops answering does not belong in
+                // the table, and without this it stays there until a refresh's
+                // liveness check evicts it.
                 //
                 // The lookup check is excluded: its responder is by definition
                 // not in the table yet, and its failure is what the check
@@ -3414,14 +3300,14 @@ where
                         ..
                     } = &mut query.info
                     {
-                        // go sends PUT_VALUE to **every** peer that
-                        // `GetClosestPeers` returned and waits for all of them
-                        // (`routing.go:80-98`, the `wg.Wait()` at `:98`); a
-                        // per-peer failure is only logged (`:93-95`). The
-                        // quorum therefore never shortens the send set — it is
-                        // only the result reported back. Finishing the query at
-                        // quorum left the remaining peers uncontacted, so the
-                        // record landed on fewer nodes than go stores it on.
+                        // PUT_VALUE is sent to **every** peer that
+                        // `GetClosestPeers` returned, and the sender waits
+                        // for all of them; a per-peer failure is only logged.
+                        // The quorum therefore never shortens the send set —
+                        // it is only the result reported back. Finishing the
+                        // query at quorum would leave the remaining peers
+                        // uncontacted, so the record would land on fewer
+                        // nodes.
                         success.push(source);
                     }
                 }
@@ -3820,21 +3706,20 @@ pub enum QueryResult {
     LookupCheck(LookupCheckResult),
 }
 
-/// The result of [`Behaviour::lookup_check`], go's `lookupCheck`
-/// (`dht.go:410-422`).
+/// The result of [`Behaviour::lookup_check`].
 ///
-/// go reports the request error and the number of closer peers in one value:
+/// The request error and the number of closer peers are reported in one value:
 /// the peer is rejected when the request failed **or** when it answered with
-/// an empty list while the local table already holds `bucketSize` peers.
-/// Both facts are surfaced here so the caller can apply that rule, which
-/// needs the configured bucket size.
+/// an empty list while the local table already holds `bucket_size` peers.
+/// Both facts are surfaced here so the caller can apply that rule, which needs
+/// the configured bucket size.
 #[derive(Debug, Clone)]
 pub enum LookupCheckResult {
     /// The peer answered the FIND_NODE request.
     Answered {
-        /// How many closer peers the answer contained. go filters peers
-        /// without addresses out of the reply (`handlers.go:158-161`), so an
-        /// otherwise-correct server can legitimately answer with zero.
+        /// How many closer peers the answer contained. Peers without
+        /// addresses are filtered out of the reply, so an otherwise-correct
+        /// server can legitimately answer with zero.
         closer_peers: usize,
     },
     /// The request failed: dial error, protocol error, or timeout.
@@ -3969,17 +3854,15 @@ pub type GetClosestPeersResult = Result<GetClosestPeersOk, GetClosestPeersError>
 pub struct GetClosestPeersOk {
     pub key: Vec<u8>,
     pub peers: Vec<PeerInfo>,
-    /// Peers that answered the query. go's follow-up phase dials only the peers
-    /// in `PeerHeard`/`PeerWaiting`, i.e. the ones that did **not** answer
-    /// (`query.go:115-120`); without this set the wrapper cannot tell the two
-    /// groups apart and has to dial peers that are demonstrably reachable.
+    /// Peers that answered the query. The follow-up phase dials only peers
+    /// that did **not** answer; without this set the caller cannot tell the
+    /// two groups apart and has to dial peers that are demonstrably reachable.
     pub queried: Vec<PeerId>,
-    /// Peers still `PeerWaiting` when the lookup ended.
+    /// Peers still in flight when the lookup ended.
     ///
-    /// `FindPeer` accepts a target that is `PeerQueried` **or** `PeerWaiting`
-    /// (`routing.go:697-706`); a peer in `PeerHeard` alone is not enough. With
-    /// `queried` this lets a caller reproduce that rule without a second
-    /// per-peer state channel.
+    /// `FindPeer` accepts a target that answered **or** is still in flight; a
+    /// peer that was merely heard is not enough. With `queried` this lets a
+    /// caller reproduce that rule without a second per-peer state channel.
     pub waiting: Vec<PeerId>,
 }
 
@@ -3990,14 +3873,12 @@ pub enum GetClosestPeersError {
     Timeout {
         key: Vec<u8>,
         peers: Vec<PeerInfo>,
-        /// Peers that did answer before the timeout. go's follow-up dials only
-        /// the `PeerHeard`/`PeerWaiting` complement (`query.go:115-120`), so
-        /// the timeout payload needs the answered set for the same reason the
-        /// success payload does.
+        /// Peers that did answer before the timeout. The follow-up dials only
+        /// peers that did not answer, so the timeout payload needs the
+        /// answered set for the same reason the success payload does.
         queried: Vec<PeerId>,
-        /// Peers still `PeerWaiting` at the timeout, i.e. go's
-        /// `PeerQueried`-or-`PeerWaiting` acceptance rule (`routing.go:697-706`)
-        /// minus the ones that answered.
+        /// Peers still in flight at the timeout — the in-flight-or-answered
+        /// set minus the ones that answered.
         waiting: Vec<PeerId>,
     },
 }
@@ -4204,21 +4085,20 @@ pub enum QueryInfo {
         cache_candidates: BTreeMap<kbucket::Distance, PeerId>,
     },
 
-    /// A single FIND_NODE request to one peer, asking it for its own closest
-    /// peers, initiated by [`Behaviour::lookup_check`].
+    /// A single FIND_NODE request to one peer, asking it for **its own** ID,
+    /// initiated by [`Behaviour::lookup_check`].
     ///
-    /// This is go's `lookupCheck` (`dht.go:410-422`): the peer is asked for
-    /// **its own** ID, and the response is only used to decide whether it
-    /// answers DHT queries at all. It deliberately does not iterate, does not
-    /// follow up, and does not touch the routing table — `peerFound` only calls
-    /// `validPeerFound` once this check passes (`dht.go:669-687`).
+    /// The response is only used to decide whether the peer answers DHT
+    /// queries at all. It deliberately does not iterate, does not follow up,
+    /// and does not touch the routing table; the caller admits the peer only
+    /// after this check passes.
     LookupCheck {
         /// The peer that is being probed.
         peer: PeerId,
         /// The number of closer peers the peer reported, filled in when its
-        /// answer arrives. go's acceptance rule is about `len(peerids)` of the
-        /// raw response (`dht.go:414-420`), so this counts what the peer sent
-        /// rather than what this node kept.
+        /// answer arrives. The acceptance rule is about the count in the raw
+        /// response, so this counts what the peer sent rather than what this
+        /// node kept.
         closer_peers: usize,
     },
 }
@@ -4264,9 +4144,7 @@ impl QueryInfo {
                 query_id,
             },
             QueryInfo::LookupCheck { peer, .. } => HandlerIn::FindNodeReq {
-                // go asks the peer for its **own** ID
-                // (`protoMessenger.GetClosestPeers(ctx, p, p)`,
-                // `pb/protocol_messenger.go:163`).
+                // Ask the peer for its **own** ID.
                 key: peer.to_bytes(),
                 query_id,
             },

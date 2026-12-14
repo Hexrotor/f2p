@@ -7,7 +7,6 @@ pub struct HolePunch {
     /// that could have been filtered by the Host address factory (for example: AutoRelay removes all public addresses if peer has private reachability).
     /// This is a hack!
     /// We plan to have a better address discovery and advertisement mechanism in the future.
-    /// See <https://github.com/libp2p/go-libp2p-autonat/pull/98>
     #[prost(bytes = "vec", repeated, tag = "2")]
     pub obs_addrs: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }

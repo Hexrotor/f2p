@@ -28,8 +28,8 @@
 
 pub(crate) mod behaviour;
 pub(crate) mod protocol;
-/// go's `EnableNATService` handler (`p2p/host/autonat/svc.go`), used by the
-/// wrapper instead of the `request_response` server, whose semantics differ.
+/// AutoNAT v1 server handler with explicit dial-back and throttling
+/// semantics, used instead of the `request_response` server.
 pub mod service;
 
 pub use libp2p_request_response::{InboundFailure, OutboundFailure};

@@ -49,20 +49,18 @@ use crate::{
 pub(crate) const DEFAULT_PROTO_NAME: StreamProtocol = StreamProtocol::new("/ipfs/kad/1.0.0");
 /// The default maximum size for a varint length-delimited packet.
 ///
-/// go's DHT reads with `msgio.NewVarintReaderSize(nstr, network.MessageSizeMax)`
-/// (`internal/net/message_manager.go:214`), and `MessageSizeMax` is 4 MB
-/// (`go-libp2p/core/network/network.go:23`). The stock 16 KB here is 256×
-/// smaller: a single FIND_NODE answer carrying a full bucket of peers with
-/// several addresses each routinely exceeds it, and the peer then drops the
-/// whole response with `message with 20819b exceeds maximum of 16384b`. That
-/// looked like "the target does not answer", burned a 10 s read timeout per
-/// such peer, and forced the lookup to dial further peers — the connection
-/// count go does not have.
+/// The DHT accepts messages up to `MessageSizeMax`, 4 MB, while a 16 KB limit
+/// is 256× smaller: a single FIND_NODE answer carrying a full bucket of peers
+/// with several addresses each routinely exceeds it, and the peer then drops
+/// the whole response with `message with 20819b exceeds maximum of 16384b`.
+/// That looked like "the target does not answer", burned a 10 s read timeout
+/// per such peer, and forced the lookup to dial further peers — connection
+/// counts it does not need.
 pub(crate) const DEFAULT_MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
 /// The default timeout of outbound_substreams to be 10 (seconds).
 const DEFAULT_SUBSTREAMS_TIMEOUT_S: Duration = Duration::from_secs(10);
-/// go's provider-key length cap: `len(key) > 80` is rejected by
-/// `handleGetProviders` / `handleAddProvider` (`handlers.go:179`, `:241`).
+/// Provider-key length cap: keys longer than 80 bytes are rejected by
+/// GET_PROVIDERS and ADD_PROVIDER.
 const MAX_PROVIDER_KEY_BYTES: usize = 80;
 /// Status of our connection to a node reported by the Kademlia protocol.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
@@ -379,8 +377,7 @@ fn req_msg_to_proto(kad_msg: KadRequestMsg) -> proto::Message {
     match kad_msg {
         KadRequestMsg::Ping => proto::Message {
             r#type: proto::MessageType::Ping as i32,
-            // `NewMessage(Message_PING, nil, 0)` → `SetClusterLevel(0)` → raw 1
-            // (`pb/protocol_messenger.go:252`, `pb/message.go:280-283`).
+            // PING uses cluster level 0, which is encoded as raw value 1.
             cluster_level_raw: 1,
             ..proto::Message::default()
         },
@@ -423,10 +420,8 @@ fn resp_msg_to_proto(kad_msg: KadResponseMsg) -> proto::Message {
     match kad_msg {
         KadResponseMsg::Pong => proto::Message {
             r#type: proto::MessageType::Ping as i32,
-            // go echoes the request (`handlePing`, `handlers.go:128-132`), so
-            // the reply carries the request's `ClusterLevelRaw` — go's own
-            // PING request sets `SetClusterLevel(0)` → raw 1
-            // (`pb/protocol_messenger.go:252`, `pb/message.go:280-283`).
+            // PONG echoes the PING request, carrying the same cluster level 0
+            // (raw value 1).
             cluster_level_raw: 1,
             ..proto::Message::default()
         },
@@ -483,9 +478,8 @@ fn proto_to_req_msg(message: proto::Message) -> Result<KadRequestMsg, io::Error>
                     .record
                     .ok_or_else(|| invalid_data("nil record"))?,
             )?;
-            // go's `handlePutValue` (`handlers.go:104-117`): an empty message
-            // key or a key that disagrees with the record's is an error, and
-            // the stream is reset.
+            // An empty message key or a key that disagrees with the record's
+            // is an error, and the stream is reset.
             if message.key.is_empty() {
                 return Err(invalid_data("handlePutValue but no key was provided"));
             }
@@ -495,11 +489,10 @@ fn proto_to_req_msg(message: proto::Message) -> Result<KadRequestMsg, io::Error>
             Ok(KadRequestMsg::PutValue { record })
         }
         proto::MessageType::GetValue => {
-            // go's `handleGetValue` (`handlers.go:53-57`) errors on an empty
-            // key, which makes `handleNewMessage` reset the stream
-            // (`dht_net.go:110-120`). Without the check the request is
-            // answered with a `not found` record, which tells the sender its
-            // peer is alive and serving.
+            // GET_VALUE errors on an empty key, which makes the handler reset
+            // the stream. Without the check the request is answered with a
+            // `not found` record, which tells the sender its peer is alive
+            // and serving.
             if message.key.is_empty() {
                 return Err(invalid_data("handleGetValue but no key was provided"));
             }
@@ -508,14 +501,14 @@ fn proto_to_req_msg(message: proto::Message) -> Result<KadRequestMsg, io::Error>
             })
         }
         proto::MessageType::FindNode => {
-            // go's `handleFindPeer` (`handlers.go:137-139`).
+            // FIND_NODE rejects an empty key.
             if message.key.is_empty() {
                 return Err(invalid_data("handleFindPeer with empty key"));
             }
             Ok(KadRequestMsg::FindNode { key: message.key })
         }
         proto::MessageType::GetProviders => {
-            // go's `handleGetProviders` (`handlers.go:178-183`).
+            // GET_PROVIDERS rejects keys that are too long or empty.
             if message.key.len() > MAX_PROVIDER_KEY_BYTES {
                 return Err(invalid_data("handleGetProviders key size too large"));
             }
@@ -527,7 +520,7 @@ fn proto_to_req_msg(message: proto::Message) -> Result<KadRequestMsg, io::Error>
             })
         }
         proto::MessageType::AddProvider => {
-            // go's `handleAddProvider` (`handlers.go:240-245`).
+            // ADD_PROVIDER rejects keys that are too long or empty.
             if message.key.len() > MAX_PROVIDER_KEY_BYTES {
                 return Err(invalid_data("handleAddProvider key size too large"));
             }

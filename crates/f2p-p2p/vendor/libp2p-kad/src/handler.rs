@@ -47,40 +47,35 @@ use crate::{
 
 const MAX_NUM_STREAMS: usize = 32;
 
-/// go's `streamReuseTries` (`internal/net/message_manager.go:220-223`).
+/// Maximum number of retried requests before stream reuse is abandoned.
 ///
-/// go counts a request against this limit only when it had to be retried
-/// (`:254-256`, `:308-310`). Once more than this many retried requests have
-/// gone through, the sender closes the stream after every message and falls
-/// back to one-message-per-stream for the life of the connection.
+/// A request counts against this limit only when it had to be retried. Once
+/// more than this many retried requests have gone through, the sender closes
+/// the stream after every message and falls back to one-message-per-stream
+/// for the life of the connection.
 const STREAM_REUSE_TRIES: usize = 3;
 
-/// go's `dhtStreamIdleTimeout = 1 * time.Minute` (`dht_net.go:19`).
+/// Idle timeout for an inbound DHT stream, 1 minute.
 ///
-/// `handleNewMessage` arms a `time.AfterFunc` for the whole stream and resets
-/// it after every decoded message (`:42-43`, `:81`); when it fires the stream
-/// is `Reset`. Without it a peer that opens a substream and then goes silent
-/// holds an inbound-substream slot until the connection itself dies — on a
-/// phone that is a radio wakeup per idle stream, and the slot counts against
-/// `MAX_NUM_STREAMS`.
+/// The timeout is armed for the whole stream and reset after every decoded
+/// message; when it fires the stream is reset. Without it a peer that opens a
+/// substream and then goes silent holds an inbound-substream slot until the
+/// connection itself dies — on a phone that is a radio wakeup per idle
+/// stream, and the slot counts against `MAX_NUM_STREAMS`.
 const DHT_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One outbound request in the shape go's `peerMessageSender.SendRequest` /
-/// `SendMessage` drives it (`internal/net/message_manager.go:225-313`).
+/// One outbound request, tracked through its write, flush and read stages.
 struct OutboundRequest {
     msg: KadRequestMsg,
     query_id: QueryId,
-    /// Whether the peer will answer this message, i.e. `SendRequest` rather
-    /// than `SendMessage`. go picks the function by message type
-    /// (`pb/protocol_messenger.go`): only `ADD_PROVIDER` goes out via
-    /// `SendMessage` (`:202`); everything else expects a response.
+    /// Whether the peer will answer this message. Only `ADD_PROVIDER` is sent
+    /// without expecting a response; everything else expects one.
     wants_answer: bool,
-    /// go's `retry` flag (`:231`, `:268`): whether this request has already
-    /// been retried once after an I/O error.
+    /// Whether this request has already been retried once after an I/O error.
     retried: bool,
     /// How far the request got. A retry restarts from `Write`.
     stage: OutboundStage,
-    /// go arms `dhtReadMessageTimeout` around each read (`:333-343`).
+    /// Deadline for the response read.
     read_deadline: Option<web_time::Instant>,
 }
 
@@ -111,39 +106,35 @@ pub struct Handler {
     /// Next unique ID of a connection.
     next_connec_unique_id: UniqueConnecId,
 
-    /// go's `peerMessageSender.s` (`message_manager.go:198-218`): one outbound
-    /// stream per peer, reused across messages. `None` means the next request
-    /// must open a new substream.
+    /// One outbound stream per peer, reused across messages. `None` means the
+    /// next request must open a new substream.
     outbound_sink: Option<KadOutStreamSink<Stream>>,
 
-    /// go's `peerMessageSender.singleMes` (`message_manager.go:171`), a
-    /// per-sender counter that only ever grows: it is incremented after a
-    /// request that had to be retried succeeds (`:254-256`, `:308-310`), and
-    /// once it exceeds [`STREAM_REUSE_TRIES`] every later message closes the
-    /// stream instead of reusing it.
+    /// A per-connection counter that only ever grows: it is incremented after
+    /// a request that had to be retried succeeds, and once it exceeds
+    /// [`STREAM_REUSE_TRIES`] every later message closes the stream instead
+    /// of reusing it.
     single_mes: usize,
 
-    /// The request go's `peerMessageSender` would be inside of right now
-    /// (`:225-313`): go serializes requests per peer behind `ms.lk`, so at
-    /// most one outbound request exists at a time.
+    /// The outbound request currently in flight. Requests are serialized per
+    /// peer, so at most one exists at a time.
     outbound: Option<OutboundRequest>,
 
     /// Whether an `OutboundSubstreamRequest` is awaiting its negotiation, so
     /// repeated polls do not ask for another substream.
     outbound_negotiating: bool,
 
-    /// A retired sink whose `poll_close` (go's `ms.s.Close()`) has not
-    /// finished flushing yet.
+    /// A retired sink whose `poll_close` has not finished flushing yet.
     outbound_closing: Option<KadOutStreamSink<Stream>>,
 
-    /// The `dhtReadMessageTimeout` timer for the request currently in
+    /// The read timeout timer for the request currently in
     /// `OutboundStage::Read`.
     ///
     /// It must outlive a single `poll`: a freshly created `Delay` starts its
-    /// clock at creation, so rebuilding it on every poll (which is what the
-    /// stock code did) means the deadline is pushed forward each time and the
-    /// read never times out. That leaves a silent peer `Waiting` forever and
-    /// the lookup can never terminate.
+    /// clock at creation, so rebuilding it on every poll would push the
+    /// deadline forward each time and the read would never time out. That
+    /// leaves a silent peer `Waiting` forever and the lookup can never
+    /// terminate.
     read_timer: Option<std::pin::Pin<Box<futures_timer::Delay>>>,
 
     /// Events produced outside `poll` (a failed stream negotiation) and
@@ -188,8 +179,7 @@ enum InboundSubstreamState {
         first: bool,
         connection_id: UniqueConnecId,
         substream: KadInStreamSink<Stream>,
-        /// go's `dhtStreamIdleTimeout` (`dht_net.go:19`), reset after every
-        /// decoded message (`:81`).
+        /// Idle deadline, reset after every decoded message.
         idle_deadline: web_time::Instant,
     },
     /// Waiting for the behaviour to send a [`HandlerIn`] event containing the response.
@@ -561,10 +551,9 @@ impl Handler {
             info: (),
         }: FullyNegotiatedOutbound<<Self as ConnectionHandler>::OutboundProtocol>,
     ) {
-        // The negotiated stream becomes the reused outbound sink
-        // (`message_manager.go:198-218`, `prep`). If a sink is already
-        // installed the negotiation raced a reuse; the fresh stream is
-        // dropped, which resets it, and the live one keeps serving.
+        // The negotiated stream becomes the reused outbound sink. If a sink
+        // is already installed the negotiation raced a reuse; the fresh
+        // stream is dropped, which resets it, and the live one keeps serving.
         if self.outbound_sink.is_none() {
             self.outbound_sink = Some(stream);
         }
@@ -639,20 +628,16 @@ impl Handler {
             });
     }
 
-    /// Drives one outbound request at a time, as go's per-peer
-    /// `peerMessageSender` does behind `ms.lk` (`internal/net/message_manager.go:225-313`).
+    /// Drives one outbound request at a time.
     ///
-    /// go's `SendRequest` does not close the stream after one message: it
-    /// keeps `ms.s` and reuses it (`:198-218`). An I/O error — a failed write,
-    /// a read failure, or `dhtReadMessageTimeout` (`:333-343`) — resets the
-    /// stream and retries the request once (`:237-247`, `:274-302`); the retry
-    /// opens a fresh stream through `prep`. The second failure is reported as
-    /// `QueryError`.
+    /// A stream is not closed after one message: it is kept and reused. An
+    /// I/O error — a failed write, a read failure, or the read timeout —
+    /// resets the stream and retries the request once; the retry opens a
+    /// fresh stream. The second failure is reported as `QueryError`.
     ///
-    /// `singleMes` (`:171`) counts only requests that had to be retried
-    /// (`:254-256`, `:308-310`). Once it exceeds [`STREAM_REUSE_TRIES`], go
-    /// stops reusing and closes the stream after every message, reverting to
-    /// one-message-per-stream (`:251-256`, `:304-312`).
+    /// [`STREAM_REUSE_TRIES`] counts only requests that had to be retried.
+    /// Once it exceeds that limit, the stream is closed after every message,
+    /// reverting to one-message-per-stream.
     fn poll_outbound(
         &mut self,
         cx: &mut Context<'_>,
@@ -663,13 +648,13 @@ impl Handler {
             Pending,
             /// The request completed; `Some` carries the response to report.
             Complete(Option<KadResponseMsg>),
-            /// go's write or read error path, retried once at most.
+            /// The write or read error path, retried once at most.
             IoFailed(io::Error),
         }
 
         loop {
-            // Finish a retired stream's FIN before opening the next one, as
-            // go's `ms.s.Close()` completes synchronously (`:252`, `:306`).
+            // Finish a retired stream's FIN before opening the next one,
+            // matching a synchronous close.
             if self.poll_close_retired(cx).is_pending() {
                 return Poll::Pending;
             }
@@ -689,7 +674,7 @@ impl Handler {
             }
 
             if self.outbound_sink.is_none() {
-                // go's `prep` (`:198-218`): open a stream when there is none.
+                // Open a stream when there is none.
                 if self.outbound_negotiating {
                     return Poll::Pending;
                 }
@@ -727,8 +712,8 @@ impl Handler {
                                 Step::Complete(None)
                             }
                         }
-                        // `writeMsg` includes the flush (`:316-318`), so a
-                        // flush failure is a write failure.
+                        // The write includes the flush, so a flush failure is
+                        // a write failure.
                         Poll::Ready(Err(e)) => Step::IoFailed(e),
                         Poll::Pending => Step::Pending,
                     },
@@ -737,10 +722,9 @@ impl Handler {
                         Poll::Ready(Some(Err(e))) => Step::IoFailed(e),
                         Poll::Ready(None) => Step::IoFailed(io::ErrorKind::UnexpectedEof.into()),
                         Poll::Pending => {
-                            // go races every read against
-                            // `dhtReadMessageTimeout` (`:320-344`), and a
+                            // Every read races against the read timeout, and a
                             // timeout is retried like any other read error.
-                            // The vendored timeout defaults to the same 10 s.
+                            // The timeout defaults to 10 s.
                             //
                             // The timer is created once, when the request
                             // entered `Read`, and kept in `read_timer`; a
@@ -767,9 +751,8 @@ impl Handler {
                 Step::Complete(response) => {
                     let req = self.outbound.take().expect("a request is in flight");
                     if self.single_mes > STREAM_REUSE_TRIES {
-                        // go closes the stream after the message that found
-                        // `singleMes` already past the limit (`:251-256`,
-                        // `:304-312`).
+                        // Close the stream after the message that found the
+                        // retry count already past the limit.
                         self.retire_sink(cx);
                     } else if req.retried {
                         self.single_mes += 1;
@@ -783,17 +766,15 @@ impl Handler {
                 }
                 Step::IoFailed(err) => {
                     self.read_timer = None;
-                    // go resets the stream on any write or read error
-                    // (`:238`, `:275`, `:289`). Dropping the sink is a
-                    // yamux RST, the same wire effect as `ms.s.Reset()`.
+                    // Reset the stream on any write or read error. Dropping
+                    // the sink is a yamux RST, the same wire effect as a
+                    // stream reset.
                     self.outbound_sink = None;
                     self.outbound_negotiating = false;
                     let req = self.outbound.as_mut().expect("a request is in flight");
-                    // go also skips the retry when the read failed because
-                    // the caller's context was cancelled (`:291-294`).
-                    // rust-libp2p never hands the handler that cancellation,
-                    // so the retry always happens; `dhtReadMessageTimeout`
-                    // keeps it bounded.
+                    // A cancelled caller context would skip the retry, but the
+                    // handler is never handed that cancellation, so the retry
+                    // always happens; the read timeout keeps it bounded.
                     if req.retried {
                         let req = self.outbound.take().expect("a request is in flight");
                         return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(
@@ -811,14 +792,14 @@ impl Handler {
         }
     }
 
-    /// go's `ms.s.Close()` (`message_manager.go:252`, `:306`): a clean FIN,
-    /// not the RST a dropped stream would send.
+    /// Closes a stream with a clean FIN, not the RST a dropped stream would
+    /// send.
     fn retire_sink(&mut self, cx: &mut Context<'_>) {
         let Some(mut sink) = self.outbound_sink.take() else {
             return;
         };
         match Pin::new(&mut sink).poll_close(cx) {
-            // go discards the error from `ms.s.Close()`.
+            // The close error is discarded.
             Poll::Ready(_) => {}
             Poll::Pending => self.outbound_closing = Some(sink),
         }
@@ -950,13 +931,12 @@ impl ConnectionHandler for Handler {
                 }
 
                 self.mode = new_mode;
-                // go's `moveToClientMode` (`dht.go:801-821`) does more than stop
-                // accepting new substreams: it walks every connection and
-                // `Reset()`s every inbound stream still using a DHT protocol.
-                // Switching to `DeniedUpgrade` only affects future streams, so
-                // without this an open DHT stream from before the mode switch
-                // would keep being answered in client mode. go resets rather
-                // than closes gracefully (`dht_net.go:31`, `dht.go:816`).
+                // Switching to client mode does more than stop accepting new
+                // substreams: every inbound stream still using a DHT protocol
+                // is reset. Switching to `DeniedUpgrade` only affects future
+                // streams, so without this an open DHT stream from before the
+                // mode switch would keep being answered in client mode. Streams
+                // are reset rather than closed gracefully.
                 if new_mode == Mode::Client {
                     for state in self.inbound_substreams.iter_mut() {
                         state.close();
@@ -1011,10 +991,9 @@ impl ConnectionHandler for Handler {
                 self.on_fully_negotiated_inbound(fully_negotiated_inbound)
             }
             ConnectionEvent::DialUpgradeError(ev) => {
-                // go's `prep` failure (`message_manager.go:209-212`): the
-                // request that asked for this stream fails with the upgrade
-                // error. Events cannot be returned from this callback, so the
-                // failure is queued for `poll`.
+                // Failure to open the stream: the request that asked for it
+                // fails with the upgrade error. Events cannot be returned from
+                // this callback, so the failure is queued for `poll`.
                 self.outbound_negotiating = false;
                 if self.outbound_sink.is_none()
                     && let Some(req) = self.outbound.take()
@@ -1119,8 +1098,8 @@ impl futures::Stream for InboundSubstreamState {
                     mut substream,
                     idle_deadline,
                 } => {
-                    // go's `time.AfterFunc(dhtStreamIdleTimeout, ...)` resets
-                    // the stream when nothing arrives (`dht_net.go:42-43`).
+                    // Reset the stream when nothing arrives before the idle
+                    // deadline.
                     if web_time::Instant::now() >= idle_deadline {
                         tracing::debug!("inbound DHT stream idle past dhtStreamIdleTimeout, resetting");
                         return Poll::Ready(None);
@@ -1144,14 +1123,11 @@ impl futures::Stream for InboundSubstreamState {
                     };
                     match polled {
                     Poll::Ready(Some(Ok(KadRequestMsg::Ping))) => {
-                        // go answers every PING with its own message echoed
-                        // back (`handlePing`, `handlers.go:128-132`), and
-                        // `pingAndEvictPeers` (`rtrefresh/rt_refresh_manager.go:165-170`)
-                        // removes a routing-table peer that does not answer.
-                        // Closing the stream here — what the stock handler did
-                        // — makes this node look dead to every go peer's
-                        // liveness sweep, so it gets evicted from their tables
-                        // within one refresh cycle.
+                        // Answer every PING with a PONG: peers remove a
+                        // routing-table entry that does not answer a ping.
+                        // Closing the stream here would make this node look
+                        // dead to a peer's liveness sweep, so it would be
+                        // evicted from remote tables within one refresh cycle.
                         *this = InboundSubstreamState::PendingSend(
                             connection_id,
                             substream,
@@ -1187,8 +1163,8 @@ impl futures::Stream for InboundSubstreamState {
                             first: false,
                             connection_id,
                             substream,
-                            // go resets the idle timer after every decoded
-                            // message (`dht_net.go:81`).
+                            // Reset the idle timer after every decoded
+                            // message.
                             idle_deadline: web_time::Instant::now() + DHT_STREAM_IDLE_TIMEOUT,
                         };
                         return Poll::Ready(Some(ConnectionHandlerEvent::NotifyBehaviour(
@@ -1268,8 +1244,8 @@ impl futures::Stream for InboundSubstreamState {
                                 first: false,
                                 connection_id: id,
                                 substream,
-                                // go resets the idle timer after every decoded
-                                // message (`dht_net.go:81`).
+                                // Reset the idle timer after every decoded
+                                // message.
                                 idle_deadline: web_time::Instant::now() + DHT_STREAM_IDLE_TIMEOUT,
                             };
                         }

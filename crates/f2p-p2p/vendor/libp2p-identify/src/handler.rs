@@ -95,10 +95,9 @@ pub struct Handler {
     /// Address observed by or for the remote.
     observed_addr: Multiaddr,
 
-    /// Whether this connection runs over loopback, i.e. go's
-    /// `viaLoopback := manet.IsIPLoopback(localAddr) || manet.IsIPLoopback(remoteAddr)`
-    /// (`p2p/protocol/identify/id.go:652`). Captured once: the connection's
-    /// endpoints do not change.
+    /// Whether this connection runs over loopback, i.e. either endpoint is a
+    /// loopback address. Captured once: the connection's endpoints do not
+    /// change.
     via_loopback: bool,
 
     /// Identify information about the remote peer.

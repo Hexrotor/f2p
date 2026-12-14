@@ -224,7 +224,8 @@ pub(crate) struct State {
     /// lives here. See [`crate::dht::refresh::refresh_stale_cpl`].
     pub(crate) cpl_refresh_cursor: usize,
     pub(crate) cpl_refresh_max: usize,
-    /// Extension: cap the per-refresh CPL walk at `0..=N`; `0` = no cap.
+    /// Extension: cap the per-refresh CPL walk at `0..=N`, where CPL 0 is the
+    /// farthest bucket; `0` = no cap. Applies to forced and periodic passes.
     pub(crate) refresh_cpl_limit: usize,
     /// Set while walking the gap rule's look-ahead range: its inclusive upper
     /// bound, if any.

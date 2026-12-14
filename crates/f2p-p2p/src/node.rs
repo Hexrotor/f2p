@@ -292,9 +292,10 @@ async fn run(
     rcmgr_gc_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     rcmgr_gc_timer.tick().await;
 
-    // At startup the refresh manager force-refreshes every CPL bucket
-    // regardless of `cpl_refreshed_at`. On a fresh node that is what fills the
-    // far buckets before the first external lookup ever arrives.
+    // At startup the refresh manager force-refreshes every CPL bucket allowed
+    // by `refresh_cpl_limit` regardless of `cpl_refreshed_at`. On a fresh node
+    // that is what fills the far buckets before the first external lookup ever
+    // arrives.
     state.cpl_refresh_pending = true;
     state.cpl_refresh_forced = true;
 

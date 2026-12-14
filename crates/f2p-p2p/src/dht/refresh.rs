@@ -31,9 +31,8 @@ pub(crate) const RT_FREEZE_TIMEOUT: Duration = Duration::from_secs(60);
 ///   log(1/K) / log(1 - alpha/K) * RefreshInterval      when alpha < K
 ///   RefreshInterval                                     otherwise
 ///
-/// The refresh manager uses this value, while the routing table itself uses
-/// twice as much (`2 * threshold`) to keep older peers around longer. Only the
-/// smaller value matters here.
+/// The refresh sweep uses this value to decide which routing-table peers get
+/// a liveness probe before the per-CPL walk starts.
 pub(crate) fn liveness_threshold(
     concurrency: usize,
     bucket_size: usize,
@@ -216,7 +215,8 @@ pub(crate) fn ping_and_evict_peers(
 
 /// Starts the next lookup of the per-CPL refresh pass, one at a time.
 ///
-/// The pass walks CPLs `0 ..= min(max_common_prefix, 15)` and **awaits** each
+/// The pass walks CPLs `0 ..= min(max_common_prefix, 15)`, further capped to
+/// `0 ..= refresh_cpl_limit` when that limit is nonzero, and **awaits** each
 /// CPL's lookup. The actor cannot await a `Swarm` query, so the same loop is a
 /// cursor in [`State`]:
 ///

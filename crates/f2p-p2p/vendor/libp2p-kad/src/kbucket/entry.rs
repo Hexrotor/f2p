@@ -237,10 +237,9 @@ where
 
     /// Attempts to insert the entry into a bucket.
     ///
-    /// `replaceable` is go's `isReplaceable` argument to `TryAddPeer`
-    /// (`go-libp2p-kbucket table.go:192`). go passes `isBootsrapping` there, so
-    /// only peers admitted while the table is still empty carry the flag and
-    /// can later be evicted by [`super::bucket::KBucket::replaceable_key`].
+    /// `replaceable` marks a peer that may later be evicted by
+    /// [`super::bucket::KBucket::replaceable_key`]; only peers admitted
+    /// while the table is still empty carry the flag.
     pub(crate) fn insert(
         self,
         value: TVal,

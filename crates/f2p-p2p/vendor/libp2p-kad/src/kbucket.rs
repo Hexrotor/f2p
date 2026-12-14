@@ -129,21 +129,21 @@ pub(crate) struct KBucketsTable<TKey, TVal> {
     /// The list of evicted entries that have been replaced with pending
     /// entries since the last call to [`KBucketsTable::take_applied_pending`].
     applied_pending: VecDeque<AppliedPending<TKey, TVal>>,
-    /// How many of the 256 `buckets` are in use, i.e. go's `len(rt.buckets)`.
+    /// How many of the 256 `buckets` are in use.
     ///
-    /// go's table starts with **one** bucket and only adds another when the
-    /// last one overflows: `bucketIdForPeer` clamps every CPL at or above the
-    /// bucket count into that last bucket (`go-libp2p-kbucket table.go:552-560`)
-    /// and `nextBucket` splits it (`:403-416`). So a peer at a far CPL shares
-    /// the last bucket's `K` slots with every other far peer, and the table
-    /// stops growing at `K × bucket_count` entries.
+    /// The table starts with **one** bucket and only adds another when the
+    /// last one overflows: every common-prefix length (CPL) at or above the
+    /// bucket count is clamped into that last bucket, and overflowing the last
+    /// bucket splits it. So a peer at a far CPL shares the last bucket's `K`
+    /// slots with every other far peer, and the table stops growing at
+    /// `K × bucket_count` entries.
     ///
-    /// rust-libp2p instead maps every CPL to its own bucket out of a fixed 256,
-    /// which admits up to `K × 256` peers. That is not a bigger table for the
-    /// same peers — it is a table that keeps peers go would have rejected, and
-    /// every one of them is a connection and a query candidate. The bench shows
-    /// it directly: `conns ≈ table + 15` on both sides, and rust's table was
-    /// 2-3× go's.
+    /// Mapping every CPL to its own bucket out of a fixed 256 instead admits
+    /// up to `K × 256` peers. That is not a bigger table for the same peers —
+    /// it is a table that keeps peers the clamped layout would have rejected,
+    /// and every one of them is a connection and a query candidate. The bench
+    /// shows it directly: `conns ≈ table + 15` on both sides, and the fixed
+    /// table was 2-3× larger.
     bucket_count: usize,
 }
 
@@ -209,23 +209,22 @@ where
             buckets: (0..NUM_BUCKETS).map(|_| KBucket::new(config)).collect(),
             bucket_size: config.bucket_size,
             applied_pending: VecDeque::new(),
-            // go's table starts with a single bucket (`table.go:113-118`).
+            // The table starts with a single bucket.
             bucket_count: 1,
         }
     }
 
     /// The bucket a key at `distance` belongs to.
     ///
-    /// libp2p numbers buckets by `ilog2(distance)` — bucket 0 holds the peers
-    /// *closest* to us. go numbers them by CPL, which is the same number
-    /// mirrored: `cpl = 255 - ilog2(distance)`, bucket 0 the farthest, and
-    /// `bucketIdForPeer` clamps every CPL at or above the bucket count into the
-    /// last bucket (`go-libp2p-kbucket table.go:552-560`). Mirroring the
-    /// clamp is what matters: go's last bucket is the *near* end of the table,
-    /// where peers are rare, so `nextBucket`'s recursion terminates after a few
-    /// splits. Clamping libp2p's *far* end instead (the original misreading)
-    /// funnels the most populous region into one bucket, and every split moves
-    /// all K of them one index further until the table hits 256 buckets.
+    /// Buckets are numbered by `ilog2(distance)` — bucket 0 holds the peers
+    /// *closest* to us. Common-prefix length (CPL) is the same number
+    /// mirrored: `cpl = 255 - ilog2(distance)`, bucket 0 the farthest. Every
+    /// CPL at or above the bucket count is clamped into the last bucket in
+    /// use. Clamping at the *near* end of the table, where peers are rare, is
+    /// what matters: bucket splitting then terminates after a few splits.
+    /// Clamping the *far* end instead would funnel the most populous region
+    /// into one bucket, and every split would move all K of them one index
+    /// further until the table hits 256 buckets.
     fn index_for(&self, distance: &Distance) -> Option<BucketIndex> {
         let bits = distance.ilog2()? as usize;
         let cpl = (NUM_BUCKETS - 1 - bits).min(self.bucket_count - 1);
@@ -234,12 +233,11 @@ where
 
     /// Whether the last bucket in use holds peers at two or more distinct CPLs.
     ///
-    /// go's `UsefulNewPeer` split test (`go-libp2p-kbucket table.go:153-165`):
-    /// the peer belongs to the last bucket in use, and at least one peer
-    /// already there has a **different CPL than the newcomer**. Splitting a
-    /// bucket whose peers all share the newcomer's CPL moves nothing that
-    /// separates the newcomer, so go rejects it; otherwise the split is what
-    /// makes room.
+    /// A new peer is useful only if it belongs to the last bucket in use and
+    /// at least one peer already there has a **different CPL than the
+    /// newcomer**. Splitting a bucket whose peers all share the newcomer's
+    /// CPL moves nothing that separates the newcomer, so the peer is rejected;
+    /// otherwise the split is what makes room.
     pub(crate) fn last_bucket_can_split(&self, peer: &libp2p_identity::PeerId) -> bool {
         if !self.peer_in_last_bucket(peer) {
             return false;
@@ -251,7 +249,7 @@ where
             .any(|(n, _)| self.local_key.as_ref().distance(&n.key).ilog2() != cpl)
     }
 
-    /// Number of buckets in use, equivalent to `len(rt.buckets)` in go-libp2p-kbucket.
+    /// Number of buckets in use.
     pub(crate) fn bucket_count(&self) -> usize {
         self.bucket_count
     }
@@ -264,17 +262,16 @@ where
             .is_some_and(|i| i.get() == NUM_BUCKETS - self.bucket_count)
     }
 
-    /// go's `nextBucket` (`go-libp2p-kbucket table.go:406-419`) through
-    /// `Bucket.split` (`bucket.go:134-152`): go's last bucket is bucket
-    /// `len(buckets)-1` counting CPLs from the far end, and the split moves
-    /// every peer with a *larger* CPL (i.e. closer to us) into the new bucket.
-    /// In libp2p's mirrored numbering (`index = 255 - cpl`) that is the bucket
+    /// Splits the last bucket in use, moving every peer with a *larger* CPL
+    /// (i.e. closer to us) into a new bucket.
+    ///
+    /// The last bucket is bucket `bucket_count - 1` counting CPLs from the far
+    /// end. In the mirrored numbering (`index = 255 - cpl`) that is the bucket
     /// at `NUM_BUCKETS - bucket_count`, and the peers that move are those at a
     /// *smaller* index — nearer to us — leaving the ones whose CPL equals the
     /// old bucket's.
     ///
-    /// go repeats `nextBucket` while the new last bucket still overflows
-    /// (`table.go:414-418`), and so does this.
+    /// The split repeats while the new last bucket still overflows.
     pub(crate) fn unfold_last_bucket(&mut self) {
         let start = self.bucket_count;
         while self.bucket_count < NUM_BUCKETS {
@@ -288,7 +285,7 @@ where
             };
             // Collect first: `remove` needs the old bucket mutably. The old
             // bucket keeps CPL == the new bucket index; the rest move one step
-            // closer (`cpl > index` in go, `index < last` here).
+            // closer (`index < last`).
             let movers: Vec<TKey> = self.buckets[last]
                 .iter()
                 .filter(|(n, _)| cpl_of(n).is_some_and(|cpl| cpl > NUM_BUCKETS - 1 - last))
@@ -300,10 +297,10 @@ where
                 let Some((node, status, _)) = self.buckets[last].remove(&key) else {
                     continue;
                 };
-                // go's `split` moves every such peer unconditionally
-                // (`bucket.go:134-152`); the new bucket cannot overflow here
-                // because it was out of range before this call, so it is empty
-                // and the old bucket held at most `bucket_size` peers.
+                // Every such peer moves unconditionally; the new bucket
+                // cannot overflow here because it was out of range before
+                // this call, so it is empty and the old bucket held at most
+                // `bucket_size` peers.
                 if !matches!(self.buckets[last - 1].insert(node, status), InsertResult::Inserted) {
                     debug_assert!(false, "newly unfolded bucket must accept a mover");
                 }
@@ -358,13 +355,8 @@ where
     /// Whether the bucket holding `peer` contains an entry flagged
     /// `replaceable`.
     ///
-    /// go's `UsefulNewPeer` stage 2 (`go-libp2p-kbucket table.go:141-148`):
-    ///
-    /// ```go
-    /// for e := bucket.list.Front(); e != nil; e = e.Next() {
-    ///     if e.Value.(*PeerInfo).replaceable { return true }
-    /// }
-    /// ```
+    /// This is the second stage of the new-peer admission test: a peer is
+    /// useful when its bucket holds at least one replaceable entry.
     pub(crate) fn bucket_has_replaceable(
         &self,
         peer: &libp2p_identity::PeerId,
@@ -380,15 +372,14 @@ where
         self.bucket_size
     }
 
-    /// go's `bucket.pushFront` on a full bucket (`go-libp2p-kbucket
-    /// table.go:285-292`): the newcomer is appended **before** the victim is
-    /// removed, so the bucket temporarily holds `capacity + 1`.
+    /// Appends a newcomer to a full bucket **before** the victim is removed,
+    /// so the bucket temporarily holds `capacity + 1`.
     ///
-    /// go's `addPeer` accepts the newcomer this way whenever a replaceable
-    /// peer exists (`:279-298`), and the eviction is unconditional — go never
-    /// runs rust's "pending insertion" alternative, where a newcomer only
-    /// replaces the least-recently connected peer after a 60 s timeout. Returns
-    /// whether the key maps into a bucket (it never maps to the local key).
+    /// This accepts the newcomer whenever a replaceable peer exists, and the
+    /// eviction is unconditional — there is no "pending insertion" alternative
+    /// on this path, where a newcomer would only replace the least-recently
+    /// connected peer after a 60 s timeout. Returns whether the key maps into
+    /// a bucket (it never maps to the local key).
     pub(crate) fn push_front_over_capacity(
         &mut self,
         key: &TKey,
@@ -410,31 +401,25 @@ where
         true
     }
 
-    /// go's `RoutingTable.NearestPeers` (`go-libp2p-kbucket table.go:443-505`),
-    /// the seed selector every go lookup starts from
-    /// (`go-libp2p-kad-dht query.go:177-179`).
+    /// Selects the peers nearest to `target`, up to `count`.
     ///
-    /// go selects buckets explicitly rather than walking them by distance:
+    /// Buckets are selected explicitly rather than walked by distance:
     ///
-    /// 1. the **target's CPL bucket**, whose peers share `cpl + 1` bits with the
-    ///    target (`table.go:464`);
+    /// 1. the **target's CPL bucket**, whose peers share `cpl + 1` bits with
+    ///    the target;
     /// 2. every bucket to its right — the ones holding exactly `cpl` shared
-    ///    bits — but only while still short of `count` (`table.go:474-478`);
+    ///    bits — but only while still short of `count`;
     /// 3. then buckets to its left, one at a time, each sharing one fewer bit,
-    ///    stopping the moment `count` is reached (`table.go:487-489`);
+    ///    stopping the moment `count` is reached;
     /// 4. finally the whole union is sorted by **distance to the target** and
-    ///    truncated to `count` (`table.go:492-497`).
+    ///    truncated to `count`.
     ///
     /// Step 4 is what makes this different from a per-bucket walk: the sort is
-    /// global, so a peer from a bucket visited later can still come first. The
-    /// earlier rust implementation enumerated buckets in bit-walk order and
-    /// sorted *within* each bucket, which is a different selection and a
-    /// different order — and with go's CPL-clamped numbering it visited buckets
-    /// that no longer corresponded to the distances it assumed.
+    /// global, so a peer from a bucket visited later can still come first.
     ///
     /// `target` is compared to each peer's key by XOR distance; the bucket
-    /// numbering is go's CPL, translated to this table's mirrored index exactly
-    /// as [`Self::index_for`] does.
+    /// numbering is CPL, translated to this table's mirrored index exactly as
+    /// [`Self::index_for`] does.
     pub(crate) fn nearest_peers<K>(&mut self, target: &K, count: usize) -> Vec<TKey>
     where
         K: AsRef<KeyBytes>,
@@ -442,11 +427,11 @@ where
         if count == 0 {
             return Vec::new();
         }
-        // go: `cpl := CommonPrefixLen(id, rt.local)`, clamped into the last
-        // bucket (`table.go:448-456`). `BucketIndex::new` is `ilog2`, the mirror
-        // of CPL, so the local distance gives the same number. `ilog2` is `None`
-        // for distance zero — target == local key — where go's `CommonPrefixLen`
-        // is the full width and the clamp lands it in the last bucket.
+        // The target's CPL with the local key, clamped into the last bucket.
+        // `BucketIndex::new` is `ilog2`, the mirror of CPL, so the local
+        // distance gives the same number. `ilog2` is `None` for distance zero
+        // — target == local key — where the CPL is the full width and the
+        // clamp lands it in the last bucket.
         let target_bytes = target.as_ref();
         let local_distance = self.local_key.as_ref().distance(target);
         let target_cpl = match local_distance.ilog2() {
@@ -454,8 +439,8 @@ where
             None => self.bucket_count - 1,
         };
 
-        // go's bucket `i` is this table's `NUM_BUCKETS - 1 - i`; only the first
-        // `bucket_count` of go's buckets exist at all.
+        // Bucket `i` (counted by CPL) is this table's `NUM_BUCKETS - 1 - i`;
+        // only the first `bucket_count` buckets exist at all.
         let index_of = |cpl: usize| NUM_BUCKETS - 1 - cpl;
         let bucket_count = self.bucket_count;
         let buckets = &self.buckets;
@@ -472,39 +457,37 @@ where
             }
         };
 
-        // 1. the target's own CPL bucket (`table.go:464`).
+        // 1. the target's own CPL bucket.
         push_bucket(target_cpl, &mut picked);
 
-        // 2. buckets to its right, all at once, while short (`table.go:474-478`).
+        // 2. buckets to its right, all at once, while short.
         if picked.len() < count {
             for cpl in target_cpl + 1..bucket_count {
                 push_bucket(cpl, &mut picked);
             }
         }
 
-        // 3. buckets to its left, one at a time, until `count` is reached
-        //    (`table.go:487-489`). go's loop is `for i := cpl - 1; i >= 0; i--`
-        //    and its condition is `pds.Len() < count`.
+        // 3. buckets to its left, one at a time, until `count` is reached.
         let mut cpl = target_cpl;
         while cpl > 0 && picked.len() < count {
             cpl -= 1;
             push_bucket(cpl, &mut picked);
         }
 
-        // 4. sort the union by distance to the target and truncate
-        //    (`table.go:492-497`). `Distance` is the big-endian XOR, so its
-        //    `Ord` is go's `distance.compare`.
+        // 4. sort the union by distance to the target and truncate.
+        //    `Distance` is the big-endian XOR, so its `Ord` compares
+        //    distances.
         picked.sort_by(|a, b| a.0.cmp(&b.0));
         picked.truncate(count);
         picked.into_iter().map(|(_, k)| k).collect()
     }
 
-    /// go's `NearestPeers` again, but keeping each entry's value and status.
+    /// Same selection as [`Self::nearest_peers`], but keeping each entry's
+    /// value and status.
     ///
     /// The inbound FIND_NODE / FIND_PEER handler answers with addresses
-    /// (`handlers.go:134-166`), and go fills them straight from the routing
-    /// table entry. `nearest_peers` returns only keys, so this is the same
-    /// selection with the payload attached.
+    /// taken straight from the routing table entry. `nearest_peers` returns
+    /// only keys, so this is the same selection with the payload attached.
     pub(crate) fn nearest_entry_views<K>(&mut self, target: &K, count: usize) -> Vec<EntryView<TKey, TVal>>
     where
         K: AsRef<KeyBytes>,
@@ -514,9 +497,9 @@ where
         }
         let target_bytes = target.as_ref();
         let local_distance = self.local_key.as_ref().distance(target);
-        // `ilog2` is `None` for distance zero, i.e. target == local key. go's
-        // `CommonPrefixLen` returns the full width there, which the clamp turns
-        // into the last bucket (`table.go:454-456`), so it is not bucket 0.
+        // `ilog2` is `None` for distance zero, i.e. target == local key. The
+        // CPL is the full width there, which the clamp turns into the last
+        // bucket, so it is not bucket 0.
         let target_cpl = match local_distance.ilog2() {
             Some(bits) => (NUM_BUCKETS - 1 - bits as usize).min(self.bucket_count - 1),
             None => self.bucket_count - 1,
@@ -612,11 +595,8 @@ where
         self.applied_pending.pop_front()
     }
 
-    /// The key of a `replaceable` peer in the bucket `peer` belongs to, if any.
-    ///
-    /// go's `bucket.min(func(p1, p2) bool { return p1.replaceable })`
-    /// (`go-libp2p-kbucket table.go:275-277`) followed by the `.replaceable`
-    /// re-check at `:279`.
+    /// The key of the first `replaceable` peer in the bucket `peer` belongs
+    /// to, if any.
     pub(crate) fn replaceable_in_bucket_of(
         &self,
         peer: &libp2p_identity::PeerId,
@@ -630,8 +610,8 @@ where
 
     /// Removes the peer with the given key from the table, wherever it is.
     ///
-    /// Mirrors go's `removePeer` (`table.go:376-405`): the peer is removed
-    /// from its bucket, then trailing empty buckets are dropped.
+    /// The peer is removed from its bucket, then trailing empty buckets are
+    /// dropped.
     pub(crate) fn remove_key(&mut self, key: &TKey) -> bool {
         let Some(index) = self.index_for(&self.local_key.as_ref().distance(key)) else {
             return false;
@@ -643,30 +623,13 @@ where
         removed
     }
 
-    /// go's `removePeer`'s trailing-bucket cleanup (`go-libp2p-kbucket
-    /// table.go:383-398`):
+    /// Drops trailing empty buckets after a removal.
     ///
-    /// ```go
-    /// for {
-    ///     lastBucketIndex := len(rt.buckets) - 1
-    ///     if len(rt.buckets) > 1 && rt.buckets[lastBucketIndex].len() == 0 {
-    ///         rt.buckets = rt.buckets[:lastBucketIndex]
-    ///     } else if len(rt.buckets) >= 2 && rt.buckets[lastBucketIndex-1].len() == 0 {
-    ///         rt.buckets[lastBucketIndex-1] = rt.buckets[lastBucketIndex]
-    ///         rt.buckets = rt.buckets[:lastBucketIndex]
-    ///     } else {
-    ///         break
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// Losing the last bucket shrinks the table: `bucketIdForPeer`'s clamp
-    /// (`:556-564`) and `nextBucket`'s target both move one bucket farther
-    /// from us. In this table's mirrored numbering go's bucket `j` is index
-    /// `NUM_BUCKETS - 1 - j`, so go's last bucket is at
-    /// `NUM_BUCKETS - bucket_count` and its second-last at
-    /// `NUM_BUCKETS - bucket_count + 1`; dropping an empty last bucket is
-    /// `bucket_count -= 1`, and the second-last case moves the last bucket's
+    /// Losing the last bucket shrinks the table: the CPL clamp and the split
+    /// target both move one bucket farther from us. In the mirrored numbering
+    /// the last bucket is at `NUM_BUCKETS - bucket_count` and the second-last
+    /// at `NUM_BUCKETS - bucket_count + 1`; dropping an empty last bucket is
+    /// `bucket_count -= 1`, while the second-last case moves the last bucket's
     /// contents into that slot (a `swap`) before shrinking.
     pub(crate) fn compact_buckets(&mut self) {
         loop {
@@ -687,23 +650,20 @@ where
         }
     }
 
-    /// go's `MarkAllPeersIrreplaceable` (`table.go:307-320`): clears the
-    /// `replaceable` flag on every entry, closing the bootstrap window for
-    /// good.
+    /// Clears the `replaceable` flag on every entry, closing the bootstrap
+    /// window for good.
     pub(crate) fn mark_all_irreplaceable(&mut self) {
         for bucket in self.buckets.iter_mut().take(self.bucket_count) {
             bucket.mark_all_irreplaceable();
         }
     }
 
-    /// go's `RoutingTable.maxCommonPrefix()` (`go-libp2p-kbucket table.go:568-578`):
-    /// the largest CPL any entry shares with the local key.
+    /// The largest CPL any entry shares with the local key.
     ///
-    /// go walks its buckets with `slices.Backward` — from the last one, the
-    /// neighbour of the local key, towards the far end — and returns the first
-    /// non-empty bucket's own maximum. In this table's mirrored numbering go's
-    /// bucket `j` is index `NUM_BUCKETS - 1 - j`, so that walk ascends the
-    /// array from `NUM_BUCKETS - bucket_count` to `NUM_BUCKETS - 1`.
+    /// Buckets are walked from the one nearest the local key towards the far
+    /// end, returning the first non-empty bucket's own maximum. In the
+    /// mirrored numbering that walk ascends the array from
+    /// `NUM_BUCKETS - bucket_count` to `NUM_BUCKETS - 1`.
     pub(crate) fn max_common_prefix(&self) -> usize {
         for idx in (NUM_BUCKETS - self.bucket_count)..NUM_BUCKETS {
             let bucket = &self.buckets[idx];
@@ -720,10 +680,10 @@ where
         0
     }
 
-    /// go's `RoutingTable.NPeersForCpl` (`go-libp2p-kbucket table.go:103-121`).
+    /// Counts the peers whose CPL equals `cpl`.
     ///
-    /// go counts exactly the peers whose CPL equals `cpl`; the last bucket is a
-    /// mixed bag, so it filters there instead of returning its length.
+    /// The last bucket is a mixed bag, so it filters there instead of
+    /// returning its length.
     pub(crate) fn n_peers_for_cpl(&self, cpl: usize) -> usize {
         if cpl >= self.bucket_count - 1 {
             let bucket = &self.buckets[NUM_BUCKETS - self.bucket_count];
@@ -738,7 +698,7 @@ where
         self.buckets[NUM_BUCKETS - 1 - cpl].num_entries()
     }
 
-    /// go's `RoutingTable.Size()` (`table.go:508-516`).
+    /// Total number of entries in the buckets in use.
     pub(crate) fn count_all_entries(&self) -> usize {
         self.buckets
             .iter()
@@ -751,8 +711,7 @@ where
     /// increasing distance.
     ///
     /// Retained for the crate's own tests, which compare it against
-    /// `nearest_peers`. The lookup paths all go through `nearest_peers`, which
-    /// is go's selector.
+    /// `nearest_peers`. All lookup paths use `nearest_peers`.
     #[allow(dead_code)]
     pub(crate) fn closest_keys<'a, T>(
         &'a mut self,
@@ -1036,13 +995,11 @@ where
         self.index.range()
     }
 
-    /// The common-prefix length this bucket covers, i.e. go's `CPL`
-    /// (`go-libp2p-kbucket table_refresh.go:18-30`).
+    /// The common-prefix length this bucket covers.
     ///
-    /// go tracks a refresh timestamp per CPL; this is what lets the wrapper
-    /// reproduce `rtrefresh` without a second routing table. Buckets are
-    /// numbered by `ilog2(distance)` here, the mirror of CPL, so the conversion
-    /// goes through `NUM_BUCKETS - 1`.
+    /// Refresh timing tracks a timestamp per CPL, which avoids needing a
+    /// second routing table. Buckets are numbered by `ilog2(distance)`, the
+    /// mirror of CPL, so the conversion goes through `NUM_BUCKETS - 1`.
     pub fn cpl(&self) -> usize {
         NUM_BUCKETS - 1 - self.index.get()
     }
@@ -1223,16 +1180,14 @@ mod tests {
 
     #[test]
     fn closest() {
-        // go's `TestTableFindMultipleBuckets`
-        // (`go-libp2p-kbucket table_test.go:615-660`): peers are inserted one
-        // at a time; a full **last** bucket is split and the insert retried
-        // (`table.go:249-269`), and a peer that still does not fit is rejected
-        // (`table.go:300-304`). `NearestPeers` must then return the same order
-        // as a full-table sort.
+        // Peers are inserted one at a time; a full **last** bucket is split
+        // and the insert retried, and a peer that still does not fit is
+        // rejected. `nearest_peers` must then return the same order as a
+        // full-table sort.
         //
         // The split is manual because this exercises the low-level `Entry`
-        // API: go's `TryAddPeer` performs it inside `addPeer`, while the
-        // behaviour's `add_address` is the caller that mirrors it here.
+        // API; the behaviour's `add_address` is the caller that performs it in
+        // practice.
         let local_key = Key::from(PeerId::random());
         let mut table = KBucketsTable::<_, ()>::new(local_key, KBucketConfig::default());
         let mut peers = Vec::new();
@@ -1299,10 +1254,9 @@ mod tests {
                                     // The bucket the key is actually filed into.
                                     // `index_for` clamps every CPL at or above
                                     // the bucket count into the last bucket in
-                                    // use (go's `bucketIdForPeer`,
-                                    // `go-libp2p-kbucket table.go:556-563`), so
-                                    // the plain `ilog2` index `BucketIndex::new`
-                                    // names a bucket the peer can never occupy.
+                                    // use, so the plain `ilog2` index
+                                    // `BucketIndex::new` names a bucket the
+                                    // peer can never occupy.
                                     full_bucket_index = table
                                         .index_for(&key.distance(&local_key))
                                         .expect("the peer is not the local key");

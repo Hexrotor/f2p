@@ -49,8 +49,8 @@ pub use behaviour::{
     Behaviour, CircuitId, Config, Event, Status, StatusCode, rate_limiter::RateLimiter,
 };
 pub use protocol::{HOP_PROTOCOL_NAME, STOP_PROTOCOL_NAME};
-/// The per-circuit limit a relay may impose, i.e. what go's circuit client
-/// reads to set `Conn.Stat().Limited` (`circuitv2/client/dial.go:183-189`).
+/// The per-circuit limit a relay may impose, reported on the connection so
+/// callers can see whether the relay capped resources for this circuit.
 pub use protocol::Limit;
 
 /// Types related to the relay protocol inbound.
