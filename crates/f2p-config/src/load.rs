@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     io::Write as _,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
 };
 
@@ -243,10 +244,25 @@ impl Config {
                 )?;
             }
         }
-        if self.common.stun_servers.len() == 1 {
-            return Err(Error::Invalid(
-                "stun_servers needs at least two entries for NAT classification".into(),
-            ));
+        if !self.common.stun_servers.is_empty() {
+            if self.common.stun_servers.len() < 2 {
+                return Err(Error::Invalid(
+                    "stun_servers needs at least two entries for NAT classification".into(),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for server in &self.common.stun_servers {
+                let Some(endpoint) = normalize_stun_endpoint(server) else {
+                    return Err(Error::Invalid(format!(
+                        "invalid stun server '{server}': expected host:port"
+                    )));
+                };
+                if !seen.insert(endpoint) {
+                    return Err(Error::Invalid(format!(
+                        "duplicate stun server '{server}'; endpoints must be distinct"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -458,6 +474,45 @@ struct ConfigFile<'a> {
     common: &'a CommonConfig,
 }
 
+fn normalize_stun_endpoint(endpoint: &str) -> Option<String> {
+    if endpoint.is_empty()
+        || endpoint != endpoint.trim()
+        || endpoint.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (host, port) = endpoint.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    if let Some(inner) = host.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        if inner.contains(['[', ']']) {
+            return None;
+        }
+        let address: Ipv6Addr = inner.parse().ok()?;
+        return Some(format!("[{address}]:{port}"));
+    }
+    if host.is_empty() || host.contains([':', '[', ']']) {
+        return None;
+    }
+    let labels_valid = host
+        .split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'));
+    if !labels_valid
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+    {
+        return None;
+    }
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return Some(format!("{address}:{port}"));
+    }
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 fn dedup_preserving_order(values: &mut Vec<String>) {
     let mut seen = HashSet::new();
     values.retain(|value| seen.insert(value.clone()));
@@ -570,6 +625,68 @@ services = [
         programmatic.server.services[0].protocol = vec!["udp".into(), "udp".into(), "tcp".into()];
         programmatic.prepare().unwrap();
         assert_eq!(programmatic.server.services[0].protocol, ["udp", "tcp"]);
+    }
+
+    #[test]
+    fn stun_servers_must_be_distinct_valid_endpoints() {
+        let with_servers = |servers: &str| {
+            Config::from_toml(&SERVER_TOML.replace(
+                "[identity]",
+                &format!("[common]\nstun_servers = {servers}\n\n[identity]"),
+            ))
+            .unwrap()
+        };
+        assert!(
+            with_servers("[\"stun.a:3478\", \"stun.b:3478\"]")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            with_servers("[\"stun.a:3478\", \"STUN.A:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\"stun.a:0\", \"stun.b:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\"stun.a\", \"stun.b:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\" stun.a:3478\", \"stun.b:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\"stun.a:+3478\", \"stun.b:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\"2001:db8::1:3478\", \"stun.b:3478\"]")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            with_servers("[\"[2001:db8::1]:3478\", \"stun.b:3478\"]")
+                .validate()
+                .is_ok()
+        );
+        for invalid in [
+            "[\"[]:3478\", \"stun.b:3478\"]",
+            "[\"[stun.a]:3478\", \"stun.b:3478\"]",
+            "[\"[::1][::2]:3478\", \"stun.b:3478\"]",
+            "[\"stun.a:3478\", \"[2001:db8::1]:3478\", \"[2001:0db8:0:0:0:0:0:1]:3478\"]",
+        ] {
+            assert!(
+                with_servers(invalid).validate().is_err(),
+                "endpoint list must be rejected: {invalid}"
+            );
+        }
     }
 
     #[test]
