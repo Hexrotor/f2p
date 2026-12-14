@@ -10,16 +10,25 @@ name = "f2p"
 path = "src/main.rs"
 
 [dependencies]
+anstream = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 f2p-config = { path = "../f2p-config" }
 f2p-core = { path = "../f2p-core" }
 f2p-net = { path = "../f2p-net" }
-rpassword = "7"
+time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
 
 # Prebuilt AWS-LC assembly avoids the assembler toolchain on release builds.
 # The feature unifies with quinn/libp2p-tls's copy.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 aws-lc-sys = { version = "0.48", features = ["prebuilt-nasm"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

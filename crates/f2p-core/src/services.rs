@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     control::ControlStream,
-    error::{Error, Result},
+    error::{Error, Result, sanitized},
 };
 
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -142,8 +142,17 @@ pub async fn verify_services(
     services: &[LocalServiceConfig],
 ) -> Result<HashMap<(String, String), bool>> {
     let mut compression = HashMap::new();
-    for service in services.iter().filter(|service| service.enabled) {
+    let mut verified = 0usize;
+    tracing::info!("Verifying service configuration");
+    for service in services {
+        if !service.enabled {
+            tracing::debug!(service = %sanitized(&service.name), "Skipping disabled service");
+            continue;
+        }
+        let service_name = sanitized(&service.name);
         for protocol in &service.protocol {
+            let protocol_label = sanitized(protocol);
+            tracing::debug!(service = %service_name, protocol = %protocol_label, "Verifying service");
             let request = UnifiedMessage {
                 r#type: MessageType::ServiceRequest as i32,
                 ttl_ms: DEFAULT_TTL_MS,
@@ -162,18 +171,34 @@ pub async fn verify_services(
             }
             if !response.success {
                 let code = response.error_kind().unwrap_or(ErrorCode::NoError);
-                return Err(Error::Service {
+                let error = Error::Service {
                     code,
                     message: describe_failure(&request, code, &response.message),
-                });
+                };
+                tracing::error!(
+                    service = %service_name,
+                    protocol = %protocol_label,
+                    %error,
+                    "Service verification failed"
+                );
+                return Err(error);
             }
             let compress = response
                 .data
                 .get("zstd")
                 .map(|value| value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
+            tracing::info!(
+                service = %service_name,
+                protocol = %protocol_label,
+                "Service verified successfully"
+            );
             compression.insert((service.name.clone(), protocol.clone()), compress);
+            verified += 1;
         }
+    }
+    if verified > 0 {
+        tracing::info!("All services verified successfully");
     }
     Ok(compression)
 }
@@ -197,7 +222,7 @@ fn describe_failure(request: &UnifiedMessage, code: ErrorCode, server_message: &
             format!("invalid password for service '{}'", request.service_name)
         }
         _ if server_message.is_empty() => "service verification failed".into(),
-        _ => server_message.to_string(),
+        _ => sanitized(server_message),
     }
 }
 
@@ -227,7 +252,7 @@ async fn wait_for_service_response(
             }
             Some(MessageType::Heartbeat) => {}
             Some(MessageType::ServerShutdown) => {
-                return Err(Error::ServerShutdown(message.message));
+                return Err(Error::ServerShutdown(sanitized(&message.message)));
             }
             other => {
                 return Err(Error::Protocol(format!(

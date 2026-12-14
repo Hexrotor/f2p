@@ -15,6 +15,7 @@ use crate::{
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub const CLIENT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_MISSED_ACKS: u8 = 2;
+const SHUTDOWN_NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE_FAILURE_BASE: Duration = Duration::from_millis(250);
 const SERVICE_FAILURE_MAX: Duration = Duration::from_secs(1);
 
@@ -41,6 +42,7 @@ pub async fn run_server(
     control: &mut ControlStream,
     registry: &ServiceRegistry,
     cancel: &CancellationToken,
+    client: &str,
 ) -> Result<()> {
     let mut ticker = interval(HEARTBEAT_INTERVAL);
     ticker.tick().await; // the first tick fires immediately
@@ -51,19 +53,30 @@ pub async fn run_server(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = control
-                    .send(&shutdown(MessageType::ServerShutdown, "server shutting down"))
-                    .await;
+                tracing::info!(client = %client, "Notifying client of server shutdown");
+                let _ = tokio::time::timeout(
+                    SHUTDOWN_NOTIFY_TIMEOUT,
+                    control.send(&shutdown(MessageType::ServerShutdown, "server shutting down")),
+                )
+                .await;
                 return Ok(());
             }
             _ = ticker.tick() => {
                 if waiting_ack {
                     missed += 1;
+                    tracing::warn!(client = %client, missed, "Heartbeat ack timeout");
                     if missed >= MAX_MISSED_ACKS {
+                        tracing::warn!(
+                            client = %client,
+                            "Too many missed heartbeat acks, closing session"
+                        );
                         return Err(Error::HeartbeatTimeout);
                     }
                 }
-                control.send(&heartbeat("ping")).await?;
+                if let Err(error) = control.send(&heartbeat("ping")).await {
+                    tracing::error!(client = %client, %error, "Failed to send heartbeat");
+                    return Err(error);
+                }
                 waiting_ack = true;
             }
             message = control.recv() => {
@@ -76,7 +89,25 @@ pub async fn run_server(
                         }
                     }
                     Some(MessageType::ServiceRequest) => {
+                        let service = sanitized(&message.service_name);
+                        let protocol = sanitized(&message.protocol);
+                        tracing::debug!(
+                            client = %client,
+                            service = %service,
+                            protocol = %protocol,
+                            "Service verification request received"
+                        );
                         let decision = registry.validate(&message);
+                        if let ServiceDecision::Rejected { code, message: reason } = &decision {
+                            tracing::debug!(
+                                client = %client,
+                                service = %service,
+                                protocol = %protocol,
+                                code = ?code,
+                                reason = %sanitized(reason),
+                                "Service verification failed"
+                            );
+                        }
                         match &decision {
                             ServiceDecision::Rejected {
                                 code: ErrorCode::InvalidPassword,
@@ -99,8 +130,20 @@ pub async fn run_server(
                         let response = service_response(&message, &decision);
                         control.send(&response).await?;
                     }
-                    Some(MessageType::ClientShutdown) => return Ok(()),
-                    _ => {}
+                    Some(MessageType::ClientShutdown) => {
+                        tracing::info!(
+                            client = %client,
+                            "Received shutdown notification from client"
+                        );
+                        return Ok(());
+                    }
+                    _ => {
+                        tracing::debug!(
+                            client = %client,
+                            message_type = ?message.message_type(),
+                            "Received control message"
+                        );
+                    }
                 }
             }
         }
@@ -114,9 +157,11 @@ pub async fn run_client(control: &mut ControlStream, cancel: &CancellationToken)
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = control
-                    .send(&shutdown(MessageType::ClientShutdown, "client shutting down"))
-                    .await;
+                let _ = tokio::time::timeout(
+                    SHUTDOWN_NOTIFY_TIMEOUT,
+                    control.send(&shutdown(MessageType::ClientShutdown, "client shutting down")),
+                )
+                .await;
                 return Ok(());
             }
             _ = sleep_until(deadline) => return Err(Error::HeartbeatTimeout),
@@ -181,7 +226,7 @@ mod tests {
             ..ServerConfig::default()
         });
         let cancel = CancellationToken::new();
-        let server_task = run_server(&mut server, &registry, &cancel);
+        let server_task = run_server(&mut server, &registry, &cancel, "test");
         let client_task = async {
             client
                 .send(&UnifiedMessage {

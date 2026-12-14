@@ -26,7 +26,7 @@ use f2p_punch::{
     punch_sym_to_cone_with_budget, session_token,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
 };
@@ -36,7 +36,7 @@ use crate::{
     auth,
     control::{BoxedStream, ControlStream},
     data::DataStream,
-    error::Error,
+    error::{Error, sanitized},
     heartbeat, holepunch,
     proxy::{TCP_BUFFER_SIZE, UDP_BUFFER_SIZE, copy_bidirectional_idle},
     services::{ServiceDecision, ServiceRegistry, service_response},
@@ -45,6 +45,7 @@ use crate::{
 const SESSION_TAG: &str = "authenticated-client";
 const DATA_IDLE: Duration = Duration::from_secs(60);
 const NAT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const NAT_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CHANNEL_DEPTH: usize = 16;
@@ -85,6 +86,39 @@ struct SessionSlot {
     cancel: CancellationToken,
 }
 
+struct DirectSessionSlot {
+    id: u64,
+    cancel: CancellationToken,
+}
+
+struct DirectSessionGuard {
+    id: u64,
+    sessions: Arc<Mutex<Vec<DirectSessionSlot>>>,
+}
+
+impl DirectSessionGuard {
+    fn register(
+        sessions: Arc<Mutex<Vec<DirectSessionSlot>>>,
+        id: u64,
+        cancel: CancellationToken,
+    ) -> Self {
+        sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(DirectSessionSlot { id, cancel });
+        Self { id, sessions }
+    }
+}
+
+impl Drop for DirectSessionGuard {
+    fn drop(&mut self) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|slot| slot.id != self.id);
+    }
+}
+
 struct SessionEntryGuard {
     peer: f2p_net::PeerId,
     id: u64,
@@ -112,6 +146,14 @@ impl DirectAuthGuard {
 impl Drop for DirectAuthGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DirectCloseGuard(CancellationToken);
+
+impl Drop for DirectCloseGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -180,7 +222,7 @@ impl Drop for PunchGuard {
     }
 }
 
-/// Options for a server host. Production uses the public DHT defaults.
+/// Options for a server host. By default, hosts use the public DHT.
 #[derive(Clone, Default)]
 pub struct ServerOptions {
     pub host: f2p_net::HostOptions,
@@ -194,6 +236,7 @@ struct ServerContext {
     config: Arc<Config>,
     registry: Arc<ServiceRegistry>,
     sessions: Arc<Mutex<HashMap<f2p_net::PeerId, SessionSlot>>>,
+    direct_sessions: Arc<Mutex<Vec<DirectSessionSlot>>>,
     next_session_id: Arc<AtomicU64>,
     cancel: CancellationToken,
     nat: NatCache,
@@ -221,16 +264,29 @@ impl ServerContext {
     }
 
     async fn watch_nat(&self) {
+        let mut announced = false;
         loop {
+            if !announced {
+                tracing::info!("Detecting server NAT type...");
+                announced = true;
+            }
             match f2p_punch::nat::detect(&self.stun_servers, holepunch::STUN_TIMEOUT).await {
                 Ok(info) => {
-                    tracing::info!(nat = ?info.nat_type, "server NAT detected");
+                    tracing::info!(
+                        nat = ?info.nat_type,
+                        public = %format!("{}:{}", info.public_ip, info.public_port),
+                        "Server NAT detected"
+                    );
                     self.nat.update(info, tokio::time::Instant::now());
                     self.nat.refresh.notified().await;
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "server NAT detection failed; retrying");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tracing::warn!(
+                        %error,
+                        retry = ?NAT_RETRY_INTERVAL,
+                        "Server NAT detection failed"
+                    );
+                    tokio::time::sleep(NAT_RETRY_INTERVAL).await;
                 }
             }
         }
@@ -435,6 +491,7 @@ impl Server {
             config: Arc::new(config),
             registry,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            direct_sessions: Arc::new(Mutex::new(Vec::new())),
             next_session_id: Arc::new(AtomicU64::new(1)),
             cancel: CancellationToken::new(),
             nat: NatCache::default(),
@@ -455,16 +512,7 @@ impl Server {
             direct_slots: Arc::new(Semaphore::new(64)),
             direct_peers: Arc::new(Mutex::new(HashMap::new())),
         });
-        let mut handlers = JoinSet::new();
-        if !context.stun_servers.is_empty() {
-            let context = context.clone();
-            handlers.spawn(async move {
-                tokio::select! {
-                    _ = context.cancel.cancelled() => {},
-                    _ = context.watch_nat() => {},
-                }
-            });
-        }
+        let handlers = JoinSet::new();
 
         Ok(Self {
             context,
@@ -491,20 +539,38 @@ impl Server {
 
     /// Runs until [`Server::cancel`] is called.
     pub async fn run(mut self) -> crate::Result<()> {
+        if !self.context.stun_servers.is_empty() {
+            let context = self.context.clone();
+            self.handlers.spawn(async move {
+                tokio::select! {
+                    _ = context.cancel.cancelled() => {},
+                    _ = context.watch_nat() => {},
+                }
+            });
+        }
         loop {
             tokio::select! {
                 _ = self.context.cancel.cancelled() => break,
                 Some(inbound) = self.control_rx.recv() => {
                     if inbound.relayed {
-                        tracing::debug!(peer = %inbound.peer, "rejecting a relayed control stream");
+                        tracing::debug!(
+                            peer = %inbound.peer,
+                            "rejecting a relayed control stream"
+                        );
                         continue;
                     }
+                    let client = f2p_net::short_peer_id(&inbound.peer);
+                    tracing::debug!(
+                        client = %client,
+                        addr = %inbound.observed_addr,
+                        "New control stream"
+                    );
                     let context = self.context.clone();
                     self.handlers.spawn(async move {
                         let peer = inbound.peer;
                         let stream = Box::new(inbound.stream.compat());
                         if let Err(error) = run_control_session(peer, stream, context, None).await {
-                            tracing::debug!(%peer, %error, "control session ended");
+                            tracing::debug!(client = %client, %error, "control session ended");
                         }
                     });
                 }
@@ -524,12 +590,11 @@ impl Server {
                     };
                     let context = self.context.clone();
                     self.handlers.spawn(async move {
-                        let _guard = guard;
                         let peer = inbound.peer;
                         let relayed = inbound.relayed;
                         let observed = inbound.observed_addr.clone();
                         let stream = Box::new(inbound.stream.compat());
-                        if let Err(error) = handle_signaling(peer, relayed, observed, stream, context).await {
+                        if let Err(error) = handle_signaling(peer, relayed, observed, stream, context, guard).await {
                             tracing::debug!(%peer, %error, "hole-punch signaling ended");
                         }
                     });
@@ -551,6 +616,15 @@ impl Server {
         {
             slot.cancel.cancel();
         }
+        for slot in self
+            .context
+            .direct_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            slot.cancel.cancel();
+        }
         // Give control sessions a moment to send their shutdown notice and
         // finish their cleanup before aborting long-lived stream tasks.
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -567,6 +641,7 @@ impl Server {
             return;
         }
         let peer = inbound.peer;
+        let client = f2p_net::short_peer_id(&peer);
         let session_cancel = self
             .context
             .sessions
@@ -575,13 +650,16 @@ impl Server {
             .get(&peer)
             .map(|slot| slot.cancel.clone());
         let Some(session_cancel) = session_cancel else {
-            tracing::warn!(%peer, "rejecting a data stream from an unauthenticated peer");
+            tracing::debug!(
+                client = %client,
+                "Rejecting a data stream from an unauthenticated peer"
+            );
             return;
         };
         let guard = match self.context.begin_data(peer) {
             Ok(guard) => guard,
             Err(error) => {
-                tracing::debug!(%peer, %error, "rejecting an inbound data stream");
+                tracing::debug!(client = %client, %error, "rejecting an inbound data stream");
                 return;
             }
         };
@@ -592,7 +670,7 @@ impl Server {
             if let Err(error) =
                 handle_data_stream(peer, stream, zstd, context, session_cancel).await
             {
-                tracing::debug!(%peer, %error, "data stream ended");
+                tracing::debug!(client = %client, %error, "data stream ended");
             }
         });
     }
@@ -614,7 +692,18 @@ async fn run_control_session(
     direct: Option<DirectSession>,
 ) -> crate::Result<()> {
     let mut stream = stream;
+    let client = f2p_net::short_peer_id(&peer);
+    let _direct_close = direct
+        .as_ref()
+        .map(|direct| DirectCloseGuard(direct.close.clone()));
     let pre_auth = context.begin_pre_auth(peer)?;
+    if !context.config.server.password_hash.is_empty() {
+        tracing::info!(
+            client = %client,
+            timeout = ?auth::AUTH_TIMEOUT,
+            "Waiting for client authentication"
+        );
+    }
     let auth_result = auth::server_authenticate_stream(
         &mut stream,
         &context.config.server.password_hash,
@@ -625,16 +714,15 @@ async fn run_control_session(
         Ok(()) => {
             context.clear_auth_failures(peer);
             drop(pre_auth);
+            tracing::info!(client = %client, "Client authentication successful");
         }
         Err(error) => {
             // Keep the admission slot while backing off so a failed attempt
             // cannot immediately retry, and grow the delay per peer.
             let delay = context.record_auth_failure(peer);
+            tracing::warn!(client = %client, %error, "Authentication failed");
             tokio::time::sleep(delay).await;
             drop(pre_auth);
-            if let Some(direct) = &direct {
-                direct.close.cancel();
-            }
             return Err(error);
         }
     }
@@ -666,14 +754,25 @@ async fn run_control_session(
             active: true,
         });
         if let Err(error) = context.node.tag_peer(peer, SESSION_TAG, 100).await {
-            tracing::warn!(%peer, %error, "could not tag the authenticated peer");
+            tracing::warn!(client = %client, %error, "could not tag the authenticated peer");
         }
     }
+    let _direct_session_guard = direct.as_ref().map(|_| {
+        let id = context.next_session_id.fetch_add(1, Ordering::Relaxed);
+        DirectSessionGuard::register(context.direct_sessions.clone(), id, session_cancel.clone())
+    });
+    if context.cancel.is_cancelled() {
+        session_cancel.cancel();
+    }
 
-    let result = heartbeat::run_server(&mut control, &context.registry, &session_cancel).await;
+    let result =
+        heartbeat::run_server(&mut control, &context.registry, &session_cancel, &client).await;
     // The control session owns all data streams opened under it; ending it
     // must cancel them even if the later disconnect does not take effect.
     session_cancel.cancel();
+    if let Err(error) = &result {
+        tracing::warn!(client = %client, %error, "Control session ended");
+    }
 
     if let Some(mut session) = session
         && session.remove()
@@ -689,9 +788,7 @@ async fn run_control_session(
             let _ = context.node.disconnect(peer).await;
         }
     }
-    if let Some(direct) = &direct {
-        direct.close.cancel();
-    }
+    tracing::info!(client = %client, "Client disconnected");
     result
 }
 
@@ -711,12 +808,57 @@ async fn handle_data_stream(
     }
 }
 
+async fn forward_stream<S>(
+    data: DataStream,
+    local: S,
+    client: &str,
+    service: &str,
+    protocol: &str,
+    target: &str,
+    buffer_size: usize,
+) -> crate::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tracing::info!(
+        client = %client,
+        service = %service,
+        protocol = %protocol,
+        target = %target,
+        "Connected to target"
+    );
+    match copy_bidirectional_idle(data, local, DATA_IDLE, buffer_size).await {
+        Ok(()) => {
+            tracing::debug!(
+                client = %client,
+                service = %service,
+                protocol = %protocol,
+                target = %target,
+                "Forwarding ended"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(
+                client = %client,
+                service = %service,
+                protocol = %protocol,
+                target = %target,
+                %error,
+                "Forwarding ended"
+            );
+            Err(error.into())
+        }
+    }
+}
+
 async fn forward_data(
     peer: f2p_net::PeerId,
     stream: BoxedStream,
     zstd: bool,
     context: &ServerContext,
 ) -> crate::Result<()> {
+    let client = f2p_net::short_peer_id(&peer);
     let params = crate::data::params_from_config(&context.config);
     let mut data = DataStream::with_compression(stream, zstd, params);
 
@@ -733,6 +875,8 @@ async fn forward_data(
         )));
     }
 
+    let service = sanitized(&request.service_name);
+    let protocol_label = sanitized(&request.protocol);
     let mut decision = context.registry.validate(&request);
     if let ServiceDecision::Ready { compress, .. } = &decision
         && *compress != zstd
@@ -741,6 +885,16 @@ async fn forward_data(
             code: f2p_proto::ErrorCode::ProtocolNotSupported,
             message: "stream compression does not match the service".into(),
         };
+    }
+    if let ServiceDecision::Rejected { code, message } = &decision {
+        tracing::debug!(
+            client = %client,
+            service = %service,
+            protocol = %protocol_label,
+            code = ?code,
+            reason = %sanitized(message),
+            "Service request rejected"
+        );
     }
     match &decision {
         ServiceDecision::Rejected {
@@ -766,6 +920,15 @@ async fn forward_data(
     let ServiceDecision::Ready { target, .. } = decision else {
         return Ok(());
     };
+    let target_label = sanitized(&target);
+    tracing::info!(
+        client = %client,
+        service = %service,
+        protocol = %protocol_label,
+        target = %target_label,
+        compress = zstd,
+        "Forwarding request"
+    );
     let data = if request.protocol == "udp" {
         data.into_datagram()
     } else {
@@ -774,27 +937,91 @@ async fn forward_data(
 
     match request.protocol.as_str() {
         "tcp" => {
-            let local = tokio::time::timeout(
+            let local = match tokio::time::timeout(
                 TARGET_CONNECT_TIMEOUT,
                 tokio::net::TcpStream::connect(&target),
             )
             .await
-            .map_err(|_| Error::Timeout("target TCP connect"))??;
-            copy_bidirectional_idle(data, local, DATA_IDLE, TCP_BUFFER_SIZE).await?;
+            {
+                Ok(Ok(local)) => local,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        client = %client,
+                        service = %service,
+                        protocol = %protocol_label,
+                        target = %target_label,
+                        %error,
+                        "Could not connect to target"
+                    );
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        client = %client,
+                        service = %service,
+                        protocol = %protocol_label,
+                        target = %target_label,
+                        "Timed out connecting to target"
+                    );
+                    return Err(Error::Timeout("target TCP connect"));
+                }
+            };
+            forward_stream(
+                data,
+                local,
+                &client,
+                &service,
+                &protocol_label,
+                &target_label,
+                TCP_BUFFER_SIZE,
+            )
+            .await?;
         }
         "udp" => {
-            let local = tokio::time::timeout(
+            let local = match tokio::time::timeout(
                 TARGET_CONNECT_TIMEOUT,
                 crate::udp::UdpConn::connect(&target),
             )
             .await
-            .map_err(|_| Error::Timeout("target UDP connect"))??;
-            copy_bidirectional_idle(data, local, DATA_IDLE, UDP_BUFFER_SIZE).await?;
+            {
+                Ok(Ok(local)) => local,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        client = %client,
+                        service = %service,
+                        protocol = %protocol_label,
+                        target = %target_label,
+                        %error,
+                        "Could not connect to target"
+                    );
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        client = %client,
+                        service = %service,
+                        protocol = %protocol_label,
+                        target = %target_label,
+                        "Timed out connecting to target"
+                    );
+                    return Err(Error::Timeout("target UDP connect"));
+                }
+            };
+            forward_stream(
+                data,
+                local,
+                &client,
+                &service,
+                &protocol_label,
+                &target_label,
+                UDP_BUFFER_SIZE,
+            )
+            .await?;
         }
         _ => {
             return Err(Error::Protocol(format!(
                 "protocol '{}' is not implemented for data streams",
-                request.protocol
+                sanitized(&request.protocol)
             )));
         }
     }
@@ -807,9 +1034,24 @@ async fn handle_signaling(
     observed: f2p_net::Multiaddr,
     mut stream: BoxedStream,
     context: Arc<ServerContext>,
+    signaling_guard: PeerGuard,
 ) -> crate::Result<()> {
+    let client_label = f2p_net::short_peer_id(&peer);
+    tracing::debug!(
+        client = %client_label,
+        relayed,
+        "Hole punch signaling request"
+    );
     let mut client = holepunch::read_client_info(&mut stream).await?;
+    tracing::debug!(
+        client = %client_label,
+        nat = ?client.endpoint.nat_type,
+        public = %format!("{}:{}", client.endpoint.public_ip, client.endpoint.public_port),
+        window = ?client.window,
+        "Received client NAT info"
+    );
     if client.endpoint.public_port == 0 {
+        tracing::debug!(client = %client_label, "Signaled punch port is zero");
         send_error_reply(&mut stream, context.nat(), PunchMethod::None).await?;
         return Err(Error::Protocol("signaled punch port is zero".into()));
     }
@@ -830,16 +1072,21 @@ async fn handle_signaling(
         }
     }
     let Some(server_nat) = context.nat() else {
+        tracing::debug!(
+            client = %client_label,
+            "NAT not yet detected, rejecting signaling request"
+        );
         send_error_reply(&mut stream, context.nat(), PunchMethod::None).await?;
         return Err(Error::Protocol("NAT detection is not ready".into()));
     };
 
     let method = determine_punch_method(client.endpoint.nat_type, server_nat.nat_type);
-    tracing::info!(
+    tracing::debug!(
+        client = %client_label,
         ?method,
         client_nat = ?client.endpoint.nat_type,
         server_nat = ?server_nat.nat_type,
-        "hole-punch method selected"
+        "Hole-punch method selected"
     );
     if method == PunchMethod::None {
         send_error_reply(&mut stream, Some(server_nat), method).await?;
@@ -850,12 +1097,20 @@ async fn handle_signaling(
         observed_ip(&observed),
         context.allow_private_punch,
     ) {
+        tracing::debug!(
+            client = %client_label,
+            "Refusing an unsafe punch target"
+        );
         send_error_reply(&mut stream, Some(server_nat), method).await?;
         return Err(Error::Protocol("refusing an unsafe punch target".into()));
     }
     let permit = match context.punch_slots.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
+            tracing::debug!(
+                client = %client_label,
+                "Too many hole punches in progress"
+            );
             send_error_reply(&mut stream, Some(server_nat), method).await?;
             return Err(Error::Protocol("too many punches in progress".into()));
         }
@@ -877,6 +1132,10 @@ async fn handle_signaling(
         _permit: permit,
     };
     if !context.begin_punch_request(peer, relayed) {
+        tracing::debug!(
+            client = %client_label,
+            "Too many hole-punch requests"
+        );
         send_error_reply(&mut stream, Some(server_nat), method).await?;
         return Err(Error::Protocol("too many hole-punch requests".into()));
     }
@@ -892,6 +1151,11 @@ async fn handle_signaling(
             match holepunch::create_socket(&context.stun_servers).await {
                 Ok((socket, mapped)) => {
                     my_nat = holepunch::nat_info(server_nat.nat_type, mapped);
+                    tracing::info!(
+                        client = %client_label,
+                        public = %format!("{}:{}", my_nat.public_ip, my_nat.public_port),
+                        "Created punch socket"
+                    );
                     punch_socket = Some(socket);
                 }
                 Err(error) => {
@@ -905,6 +1169,11 @@ async fn handle_signaling(
                 Ok((created, advertised)) => {
                     array = Some(created);
                     window = advertised;
+                    tracing::info!(
+                        client = %client_label,
+                        window = ?window,
+                        "Created punch socket array"
+                    );
                 }
                 Err(error) => {
                     send_error_reply(&mut stream, Some(my_nat), method).await?;
@@ -931,30 +1200,6 @@ async fn handle_signaling(
         error: false,
     };
     holepunch::send_server_reply(&mut stream, &reply).await?;
-
-    let task_context = context.clone();
-    let task_cancel = context.cancel.clone();
-    tokio::spawn(async move {
-        let result = tokio::select! {
-            _ = task_cancel.cancelled() => Ok(()),
-            result = run_server_punch(
-                peer,
-                client,
-                my_nat,
-                method,
-                token,
-                punch_socket,
-                array,
-                relayed,
-                task_context,
-                guard,
-            ) => result,
-        };
-        if let Err(error) = result {
-            tracing::warn!(%peer, %error, "punch or direct QUIC ended");
-        }
-    });
-
     holepunch::send_ready(
         &mut stream,
         &PunchReady {
@@ -963,6 +1208,33 @@ async fn handle_signaling(
         },
     )
     .await?;
+    tracing::info!(
+        client = %client_label,
+        ?method,
+        "Signaling complete, punch started"
+    );
+    drop(stream);
+    drop(signaling_guard);
+    if let Err(error) = run_server_punch(
+        peer,
+        client,
+        my_nat,
+        method,
+        token,
+        punch_socket,
+        array,
+        relayed,
+        context,
+        guard,
+    )
+    .await
+    {
+        tracing::warn!(
+            client = %client_label,
+            %error,
+            "Hole punch or direct QUIC failed"
+        );
+    }
     Ok(())
 }
 
@@ -1053,6 +1325,7 @@ async fn run_server_punch(
     context: Arc<ServerContext>,
     guard: PunchGuard,
 ) -> crate::Result<()> {
+    let client_label = f2p_net::short_peer_id(&peer);
     let client_addr = SocketAddr::new(
         IpAddr::V4(client.endpoint.public_ip),
         client.endpoint.public_port,
@@ -1062,70 +1335,101 @@ async fn run_server_punch(
     } else {
         MAX_PUNCH_DATAGRAMS
     };
+    tracing::info!(
+        client = %client_label,
+        ?method,
+        remote = %client_addr,
+        "Starting hole punch"
+    );
 
-    let punched = match method {
-        PunchMethod::ConeToCone => {
-            let socket = punch_socket
-                .ok_or_else(|| Error::Protocol("cone-to-cone punch without a socket".into()))?;
-            punch_cone_to_cone(socket, client_addr, client.tid, PUNCH_TIMEOUT).await?
-        }
-        PunchMethod::SymToCone => {
-            if server_nat.nat_type.is_symmetric() {
-                let listen_index = server_nat.nat_type.is_easy_symmetric().then_some(0);
-                punch_sym_to_cone_with_budget(
-                    array,
-                    client_addr,
-                    client.tid,
-                    PUNCH_TIMEOUT,
-                    listen_index,
-                    budget,
-                )
-                .await?
-            } else {
-                let socket = punch_socket.ok_or_else(|| {
-                    Error::Protocol("cone side of the punch without a socket".into())
-                })?;
-                punch_cone_to_sym_with_budget(
-                    socket,
-                    client_addr,
-                    client.window,
-                    client.endpoint.nat_type == NatType::SymmetricEasyInc,
-                    client.tid,
-                    PUNCH_TIMEOUT,
-                    budget,
-                )
-                .await?
-            }
-        }
-        PunchMethod::EasySymToEasySym => {
-            let array = array.ok_or_else(|| {
-                Error::Protocol("easy-symmetric punch without a socket array".into())
-            })?;
-            let listen_index = Some(0);
-            punch_both_easy_with_budget(
-                array,
-                client.endpoint.public_ip,
-                client.endpoint.public_port,
-                client.endpoint.nat_type == NatType::SymmetricEasyInc,
-                client.window,
-                client.tid,
-                PUNCH_TIMEOUT,
-                listen_index,
-                budget,
-            )
-            .await?
-        }
-        PunchMethod::None => return Err(Error::Protocol("no punch method".into())),
+    let punched = tokio::select! {
+        biased;
+        _ = context.cancel.cancelled() => return Ok(()),
+        result = async move {
+            let punched = match method {
+                PunchMethod::ConeToCone => {
+                    let socket = punch_socket
+                        .ok_or_else(|| Error::Protocol("cone-to-cone punch without a socket".into()))?;
+                    punch_cone_to_cone(socket, client_addr, client.tid, PUNCH_TIMEOUT).await?
+                }
+                PunchMethod::SymToCone => {
+                    if server_nat.nat_type.is_symmetric() {
+                        let listen_index = server_nat.nat_type.is_easy_symmetric().then_some(0);
+                        punch_sym_to_cone_with_budget(
+                            array,
+                            client_addr,
+                            client.tid,
+                            PUNCH_TIMEOUT,
+                            listen_index,
+                            budget,
+                        )
+                        .await?
+                    } else {
+                        let socket = punch_socket.ok_or_else(|| {
+                            Error::Protocol("cone side of the punch without a socket".into())
+                        })?;
+                        punch_cone_to_sym_with_budget(
+                            socket,
+                            client_addr,
+                            client.window,
+                            client.endpoint.nat_type == NatType::SymmetricEasyInc,
+                            client.tid,
+                            PUNCH_TIMEOUT,
+                            budget,
+                        )
+                        .await?
+                    }
+                }
+                PunchMethod::EasySymToEasySym => {
+                    let array = array.ok_or_else(|| {
+                        Error::Protocol("easy-symmetric punch without a socket array".into())
+                    })?;
+                    let listen_index = Some(0);
+                    punch_both_easy_with_budget(
+                        array,
+                        client.endpoint.public_ip,
+                        client.endpoint.public_port,
+                        client.endpoint.nat_type == NatType::SymmetricEasyInc,
+                        client.window,
+                        client.tid,
+                        PUNCH_TIMEOUT,
+                        listen_index,
+                        budget,
+                    )
+                    .await?
+                }
+                PunchMethod::None => return Err(Error::Protocol("no punch method".into())),
+            };
+            Ok::<_, Error>(punched)
+        } => result?,
     };
 
     // The punch budget covers the unauthenticated UDP work only. Acquiring the
     // direct slot before waiting for QUIC bounds pending handshakes without
     // holding a punch slot for the whole timeout.
+    let local = punched
+        .socket
+        .local_addr()
+        .map(|address| address.to_string())
+        .unwrap_or_else(|_| "-".into());
+    tracing::info!(
+        client = %client_label,
+        local = %local,
+        remote = %punched.remote,
+        "Hole punch succeeded"
+    );
     drop(guard);
     let direct = context.begin_direct(peer)?;
     let endpoint = DirectEndpoint::listen(punched.socket, token)?;
-    let connection = endpoint.accept(token).await?;
-    tracing::info!(%peer, "direct QUIC connection established");
+    let connection = tokio::select! {
+        biased;
+        _ = context.cancel.cancelled() => return Ok(()),
+        result = endpoint.accept(token) => result?,
+    };
+    tracing::info!(
+        client = %client_label,
+        "Direct QUIC connection authenticated"
+    );
     handle_direct_connection(connection, peer, context, direct).await
 }
 
@@ -1136,6 +1440,8 @@ async fn handle_direct_connection(
     direct: PeerGuard,
 ) -> crate::Result<()> {
     let _direct = direct;
+    let client_label = f2p_net::short_peer_id(&peer);
+    tracing::debug!(client = %client_label, "Handling direct QUIC connection");
     let mut control_seen = false;
     let control_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let connection_cancel = CancellationToken::new();
@@ -1144,10 +1450,19 @@ async fn handle_direct_connection(
 
     loop {
         tokio::select! {
-            _ = context.cancel.cancelled() => break,
             _ = connection_cancel.cancelled() => break,
+            _ = context.cancel.cancelled(), if !control_seen => {
+                tracing::debug!(
+                    client = %client_label,
+                    "direct QUIC connection cancelled before a control stream"
+                );
+                break;
+            }
             _ = tokio::time::sleep_until(control_deadline), if !control_seen => {
-                tracing::debug!(%peer, "direct QUIC connection never opened a control stream");
+                tracing::debug!(
+                    client = %client_label,
+                    "direct QUIC connection never opened a control stream"
+                );
                 break;
             }
             accepted = accept_stream(&connection) => {
@@ -1157,17 +1472,25 @@ async fn handle_direct_connection(
                         // One slow stream must not tear down a healthy
                         // connection; the connection-level errors still end
                         // the loop.
-                        tracing::debug!(%peer, "direct stream type timed out");
+                        tracing::debug!(
+                            client = %client_label,
+                            "direct stream type timed out"
+                        );
                         continue;
                     }
                     Err(error) => {
-                        tracing::debug!(%peer, %error, "direct QUIC stream loop ended");
+                        tracing::debug!(
+                            client = %client_label,
+                            %error,
+                            "direct QUIC stream loop ended"
+                        );
                         break;
                     }
                 };
                 match kind {
                     STREAM_CONTROL => {
                         control_seen = true;
+                        tracing::debug!(client = %client_label, "New QUIC control stream");
                         // Data stays blocked until this connection's control
                         // stream completes the password handshake.
                         let context = context.clone();
@@ -1175,54 +1498,82 @@ async fn handle_direct_connection(
                             authenticated: authenticated.clone(),
                             close: connection_cancel.clone(),
                         };
+                        let task_client = client_label.clone();
                         tasks.spawn(async move {
                             let stream: BoxedStream = Box::new(stream);
                             if let Err(error) =
                                 run_control_session(peer, stream, context, Some(direct)).await
                             {
-                                tracing::debug!(%peer, %error, "direct control session ended");
+                                tracing::debug!(
+                                    client = %task_client,
+                                    %error,
+                                    "direct control session ended"
+                                );
                             }
                         });
                     }
                     STREAM_DATA | STREAM_DATA_ZSTD => {
                         if authenticated.load(Ordering::Acquire) == 0 {
-                            tracing::warn!(%peer, "rejecting unauthenticated direct data");
+                            tracing::warn!(
+                                client = %client_label,
+                                "Rejecting unauthenticated direct data"
+                            );
                             continue;
                         }
                         let guard = match context.begin_data(peer) {
                             Ok(guard) => guard,
                             Err(error) => {
-                                tracing::debug!(%peer, %error, "rejecting a direct data stream");
+                                tracing::debug!(
+                                    client = %client_label,
+                                    %error,
+                                    "rejecting a direct data stream"
+                                );
                                 continue;
                             }
                         };
                         let zstd = kind == STREAM_DATA_ZSTD;
                         let context = context.clone();
                         let session_cancel = connection_cancel.clone();
+                        let task_client = client_label.clone();
                         tasks.spawn(async move {
                             let _guard = guard;
                             let stream: BoxedStream = Box::new(stream);
                             if let Err(error) =
                                 handle_data_stream(peer, stream, zstd, context, session_cancel).await
                             {
-                                tracing::debug!(%peer, %error, "direct data stream ended");
+                                tracing::debug!(
+                                    client = %task_client,
+                                    %error,
+                                    "direct data stream ended"
+                                );
                             }
                         });
                     }
                     _ => {
-                        tracing::warn!(%peer, kind = kind, "unknown direct stream type");
+                        tracing::warn!(
+                            client = %client_label,
+                            kind = kind,
+                            "unknown direct stream type"
+                        );
                     }
                 }
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(error) = joined {
-                    tracing::debug!(%error, "direct stream task ended abnormally");
+                    tracing::debug!(
+                        client = %client_label,
+                        %error,
+                        "direct stream task ended abnormally"
+                    );
                 }
             }
         }
     }
 
     connection_cancel.cancel();
+    // Give queued stream frames such as a shutdown notice time to leave before
+    // the connection-level close is sent.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     connection.close(0u32.into(), b"session closed");
     // Closing the connection ends every stream; let control sessions run their
     // cleanup (session entry, tag, disconnect) before aborting stragglers.
@@ -1231,6 +1582,7 @@ async fn handle_direct_connection(
     })
     .await;
     tasks.abort_all();
+    tracing::info!(client = %client_label, "Direct QUIC connection closed");
     Ok(())
 }
 

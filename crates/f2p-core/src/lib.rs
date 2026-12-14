@@ -15,7 +15,7 @@ pub mod udp;
 pub mod udp_forward;
 pub mod zstd;
 
-pub use client::{Client, ClientOptions, PasswordPrompt, Session};
+pub use client::{Client, ClientOptions, ClientReadyCallback, PasswordPrompt, Session};
 pub use error::{Error, Result};
 pub use server::{Server, ServerOptions};
 

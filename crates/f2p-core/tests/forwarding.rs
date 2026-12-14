@@ -1,6 +1,12 @@
 //! Loopback forwarding through a client and server to TCP and UDP echo targets.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use f2p_config::{
     ClientConfig, CommonConfig, Config, LocalServiceConfig, ServerConfig, ServiceConfig,
@@ -34,19 +40,6 @@ async fn wait_listen_addrs(node: &f2p_net::Node) -> Vec<f2p_net::Multiaddr> {
             "the server never reported a listen address"
         );
         sleep(Duration::from_millis(25)).await;
-    }
-}
-
-async fn wait_for_local_port(address: std::net::SocketAddr) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        match TcpStream::connect(address).await {
-            Ok(_) => return,
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                sleep(Duration::from_millis(50)).await;
-            }
-            Err(error) => panic!("the local listener never appeared: {error}"),
-        }
     }
 }
 
@@ -125,7 +118,7 @@ async fn password_pair(
             ..Config::default()
         },
         ClientOptions {
-            password_prompt: Some(Arc::new(|| {
+            password_prompt: Some(Arc::new(|| -> std::io::Result<Option<String>> {
                 panic!("configured credentials must not prompt")
             })),
             server_addrs: Some(addrs.clone()),
@@ -319,6 +312,11 @@ async fn forward_echo(shared: bool) {
     let stop_server = server.cancel_token();
     let server_task = tokio::spawn(server.run());
 
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let ready_notify = ready.clone();
+    let ready_connected = Arc::new(AtomicBool::new(false));
+    let ready_flag = ready_connected.clone();
+    let callback_target: std::net::SocketAddr = local_addr.parse().unwrap();
     let client = Client::start(
         client_config,
         ClientOptions {
@@ -326,6 +324,16 @@ async fn forward_echo(shared: bool) {
             password_prompt: None,
             server_addrs: Some(server_addrs.clone()),
             host: private_host(vec![PeerInfo::new(server_peer, server_addrs)]),
+            on_ready: Some(Arc::new(move |config: &Config| {
+                assert!(config.client.services.iter().any(|service| service.enabled));
+                let connected = std::net::TcpStream::connect_timeout(
+                    &callback_target,
+                    Duration::from_millis(500),
+                )
+                .is_ok();
+                ready_flag.store(connected, Ordering::SeqCst);
+                ready_notify.notify_one();
+            })),
         },
     )
     .await
@@ -336,7 +344,13 @@ async fn forward_echo(shared: bool) {
     let client_task = tokio::spawn(client.run());
 
     let target: std::net::SocketAddr = local_addr.parse().unwrap();
-    wait_for_local_port(target).await;
+    timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .expect("ready callback did not run");
+    assert!(
+        ready_connected.load(Ordering::SeqCst),
+        "ready callback ran before the local listeners were available"
+    );
 
     let mut connection = TcpStream::connect(target).await.unwrap();
     connection.write_all(b"hello").await.unwrap();

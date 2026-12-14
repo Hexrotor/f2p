@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
     sync::{Semaphore, mpsc},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until},
 };
 
@@ -74,16 +74,22 @@ pub(crate) fn spawn_udp_listener(
         let next_id = Arc::new(AtomicU64::new(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let mut buffer = vec![0u8; MAX_DATAGRAM];
+        let mut session_tasks = JoinSet::new();
 
         loop {
             let received = tokio::select! {
                 _ = cancel.cancelled() => break,
+                Some(_) = session_tasks.join_next(), if !session_tasks.is_empty() => continue,
                 received = socket.recv_from(&mut buffer) => received,
             };
             let (length, remote) = match received {
                 Ok(value) => value,
                 Err(error) => {
                     tracing::warn!(%error, "local UDP receive failed");
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
                     continue;
                 }
             };
@@ -123,7 +129,7 @@ pub(crate) fn spawn_udp_listener(
                             session: session.clone(),
                         },
                     );
-                    tokio::spawn(run_session(
+                    session_tasks.spawn(run_session(
                         SessionTask {
                             socket: socket.clone(),
                             remote,
@@ -154,6 +160,13 @@ pub(crate) fn spawn_udp_listener(
         }
 
         sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drop(sessions);
+        session_tasks.abort_all();
+        while let Some(joined) = session_tasks.join_next().await {
+            if let Err(error) = joined {
+                tracing::debug!(%error, "local UDP session task ended abnormally");
+            }
+        }
     })
 }
 

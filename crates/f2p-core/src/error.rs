@@ -25,6 +25,12 @@ pub enum Error {
     #[error("the server requires a password")]
     PasswordRequired,
 
+    #[error("password prompt cancelled")]
+    PasswordCancelled,
+
+    #[error("could not read password: {0}")]
+    PasswordRead(String),
+
     #[error("authentication failed: {0}")]
     Authentication(String),
 
@@ -52,17 +58,70 @@ pub enum Error {
     #[error("invalid server address: {0}")]
     InvalidAddress(String),
 
-    #[error("could not bind any enabled local listener: {0}")]
-    NoLocalListeners(#[source] std::io::Error),
+    #[error("could not bind an enabled local listener: {0}")]
+    LocalListenerBind(#[source] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Escapes control characters from text supplied by a peer before it reaches
-/// logs or a terminal.
+/// Escapes control characters and bidi format characters from text supplied
+/// by a peer before it reaches logs or a terminal. Printable non-ASCII text is
+/// kept as-is so service names stay readable.
 pub(crate) fn sanitized(text: &str) -> String {
-    text.chars()
-        .flat_map(char::escape_default)
-        .take(256)
-        .collect()
+    const MAX_CHARS: usize = 256;
+
+    fn unsafe_format(character: char) -> bool {
+        matches!(
+            character,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+    }
+    let mut out = String::with_capacity(text.len().min(MAX_CHARS));
+    let mut written = 0usize;
+    for character in text.chars() {
+        if written >= MAX_CHARS {
+            break;
+        }
+        if character.is_control() || unsafe_format(character) {
+            for escaped in character.escape_default() {
+                if written >= MAX_CHARS {
+                    break;
+                }
+                out.push(escaped);
+                written += 1;
+            }
+        } else {
+            out.push(character);
+            written += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitized;
+
+    #[test]
+    fn sanitized_keeps_printable_text_and_escapes_format_characters() {
+        assert_eq!(sanitized("服务端名称"), "服务端名称");
+        let forged = sanitized("a\nb\u{202e}c\u{00ad}d");
+        assert_eq!(forged, "a\\nb\\u{202e}c\\u{ad}d");
+    }
+
+    #[test]
+    fn sanitized_bounds_the_output_length() {
+        let long = "\u{7}".repeat(300);
+        let escaped = sanitized(&long);
+        assert!(!escaped.is_empty());
+        assert!(escaped.chars().count() <= 256);
+    }
 }
