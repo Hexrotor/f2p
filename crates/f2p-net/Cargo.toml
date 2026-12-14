@@ -1,0 +1,16 @@
+[package]
+name = "f2p-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Builds the peer-to-peer host from the f2p configuration"
+
+[dependencies]
+f2p-config = { path = "../f2p-config" }
+f2p-p2p = { path = "../f2p-p2p" }
+f2p-proto = { path = "../f2p-proto" }
+libp2p = { version = "0.57.1", default-features = false }
+multiaddr = "0.19"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"

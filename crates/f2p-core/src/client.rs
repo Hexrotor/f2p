@@ -1,0 +1,875 @@
+//! Client role: connect, authenticate, verify services and forward local
+//! listeners. A direct libp2p connection is preferred; when only a relay is
+//! available the client punches a UDP path and carries the session over QUIC.
+
+use f2p_config::{Config, LocalServiceConfig};
+use f2p_proto::signal::{NatType, PortWindow};
+use f2p_proto::{
+    DEFAULT_TTL_MS, MessageType, UnifiedMessage, control_protocol, data_protocol,
+    data_zstd_protocol, read_message_limited, signaling_protocol, write_message,
+};
+use f2p_punch::{
+    DirectEndpoint, MAX_PUNCH_DATAGRAMS, NatInfo, PUNCH_TIMEOUT, QuicConnection, STREAM_CONTROL,
+    STREAM_DATA, STREAM_DATA_ZSTD, open_stream, punch_both_easy_with_budget, punch_cone_to_cone,
+    punch_cone_to_sym, punch_sym_to_cone,
+};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener,
+    sync::Semaphore,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
+use tokio_util::{compat::FuturesAsyncReadCompatExt, sync::CancellationToken};
+
+use crate::{
+    auth,
+    control::{BoxedStream, ControlStream},
+    data::DataStream,
+    error::{Error, sanitized},
+    heartbeat,
+    holepunch::{self, SIGNAL_TIMEOUT},
+    proxy::{TCP_BUFFER_SIZE, copy_bidirectional_idle},
+    services,
+};
+
+const DATA_IDLE: Duration = Duration::from_secs(60);
+const DIRECT_WAIT: Duration = Duration::from_secs(15);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const SERVER_SHUTDOWN_DELAY: Duration = Duration::from_secs(10);
+const FIND_TIMEOUT: Duration = Duration::from_secs(120);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Matches the server's per-peer data-stream quota so excess local
+/// connections wait here instead of being accepted and then reset remotely.
+const MAX_LOCAL_CONNECTIONS: usize = 32;
+
+pub type PasswordPrompt = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct ClientOptions {
+    /// Programmatic alternative to a password source in `[client]`.
+    pub password: Option<String>,
+    /// Called when the server announces a password requirement and no
+    /// password is configured. Returning `None` aborts the attempt.
+    pub password_prompt: Option<PasswordPrompt>,
+    /// Test and static-deployment override: skip the DHT lookup.
+    pub server_addrs: Option<Vec<f2p_net::Multiaddr>>,
+    pub host: f2p_net::HostOptions,
+}
+
+pub struct Client {
+    node: f2p_net::Node,
+    config: Arc<Config>,
+    server: f2p_net::PeerId,
+    options: ClientOptions,
+    cancel: CancellationToken,
+    nat: Arc<Mutex<Option<NatInfo>>>,
+    prompted_password: Arc<Mutex<Option<String>>>,
+    data_limit: Arc<Semaphore>,
+}
+
+pub(crate) type CurrentSession = Arc<Mutex<Option<Arc<Session>>>>;
+
+enum Transport {
+    Libp2p {
+        node: Box<f2p_net::Node>,
+        server: f2p_net::PeerId,
+        base: String,
+    },
+    Direct {
+        connection: Arc<QuicConnection>,
+        _endpoint: Arc<DirectEndpoint>,
+    },
+}
+
+struct DirectConnection {
+    connection: QuicConnection,
+    endpoint: Arc<DirectEndpoint>,
+}
+
+impl Client {
+    pub async fn start(config: Config, options: ClientOptions) -> crate::Result<Self> {
+        Self::start_prepared(crate::PreparedConfig::new(config)?, options).await
+    }
+
+    pub async fn start_prepared(
+        prepared: crate::PreparedConfig,
+        options: ClientOptions,
+    ) -> crate::Result<Self> {
+        let config = prepared.0;
+        if options.password.is_some() && !config.client.password.is_empty() {
+            return Err(f2p_config::Error::Invalid(
+                "set the server password either in ClientOptions or in [client], not both".into(),
+            )
+            .into());
+        }
+        let server: f2p_net::PeerId = config
+            .client
+            .server_id
+            .parse()
+            .map_err(|error| Error::InvalidAddress(format!("{error}")))?;
+        let node = f2p_net::build_with(&config, &options.host).await?;
+        Ok(Self {
+            node,
+            config: Arc::new(config),
+            server,
+            options,
+            cancel: CancellationToken::new(),
+            nat: Arc::new(Mutex::new(None)),
+            prompted_password: Arc::new(Mutex::new(None)),
+            data_limit: Arc::new(Semaphore::new(MAX_LOCAL_CONNECTIONS)),
+        })
+    }
+
+    fn configured_password(&self) -> Option<&str> {
+        let password = &self.config.client.password;
+        self.options
+            .password
+            .as_deref()
+            .or_else(|| (!password.is_empty()).then(|| password.as_str()))
+    }
+
+    pub fn node(&self) -> &f2p_net::Node {
+        &self.node
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Connects once and returns an authenticated session. The session's
+    /// monitor task ends when the control stream dies.
+    pub async fn connect_once(&self) -> crate::Result<Session> {
+        // Network conditions can change between connection cycles.
+        *self.nat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if !self.node.is_connected(self.server).await? {
+            let info = match &self.options.server_addrs {
+                Some(addrs) => f2p_net::PeerInfo::new(self.server, addrs.clone()),
+                None => self.node.find_peer(self.server, FIND_TIMEOUT).await?,
+            };
+            self.node.connect_with_deadline(&info, DIAL_TIMEOUT).await?;
+        }
+        let _ = self.node.clear_backoff(self.server).await;
+        let _ = self.node.tag_peer(self.server, "f2p-server", 100).await;
+
+        if self.node.is_relay_connection(self.server).await? {
+            if wait_for_direct(&self.node, self.server, DIRECT_WAIT).await {
+                return self.connect_over_libp2p().await;
+            }
+            let direct = self.punch_and_connect().await?;
+            return self.session_over_direct(direct).await;
+        }
+
+        self.connect_over_libp2p().await
+    }
+
+    async fn connect_over_libp2p(&self) -> crate::Result<Session> {
+        let stream = self
+            .node
+            .new_stream_with(
+                self.server,
+                &control_protocol(&self.config.common.protocol),
+                f2p_net::RelayPolicy::Direct,
+                CONTROL_TIMEOUT,
+            )
+            .await?;
+        let control = ControlStream::from_boxed(Box::new(stream.compat()));
+        let (compression, cancel, monitor) = self.establish_control(control).await?;
+        Ok(Session {
+            transport: Transport::Libp2p {
+                node: Box::new(self.node.clone()),
+                server: self.server,
+                base: self.config.common.protocol.clone(),
+            },
+            compression: Arc::new(compression),
+            params: crate::data::params_from_config(&self.config),
+            cancel,
+            monitor: tokio::sync::Mutex::new(Some(monitor)),
+        })
+    }
+
+    async fn session_over_direct(&self, direct: DirectConnection) -> crate::Result<Session> {
+        let stream = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            open_stream(&direct.connection, STREAM_CONTROL),
+        )
+        .await
+        .map_err(|_| Error::Timeout("direct control stream"))??;
+        let control = ControlStream::from_boxed(Box::new(stream));
+        let (compression, cancel, monitor) = self.establish_control(control).await?;
+        Ok(Session {
+            transport: Transport::Direct {
+                connection: Arc::new(direct.connection),
+                _endpoint: direct.endpoint,
+            },
+            compression: Arc::new(compression),
+            params: crate::data::params_from_config(&self.config),
+            cancel,
+            monitor: tokio::sync::Mutex::new(Some(monitor)),
+        })
+    }
+
+    async fn establish_control(
+        &self,
+        mut control: ControlStream,
+    ) -> crate::Result<(
+        HashMap<(String, String), bool>,
+        CancellationToken,
+        JoinHandle<crate::Result<()>>,
+    )> {
+        let required = auth::client_wait_for_password(&mut control).await?;
+        let password = if !required {
+            String::new()
+        } else if let Some(configured) = self.configured_password() {
+            configured.to_owned()
+        } else {
+            let cached = self
+                .prompted_password
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match cached {
+                Some(password) => password,
+                None => {
+                    let entered = self
+                        .options
+                        .password_prompt
+                        .as_ref()
+                        .and_then(|prompt| prompt())
+                        .ok_or(Error::PasswordRequired)?;
+                    *self
+                        .prompted_password
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(entered.clone());
+                    entered
+                }
+            }
+        };
+        let authentication = auth::client_authenticate(&mut control, &password).await;
+        if matches!(authentication, Err(Error::Authentication(_))) {
+            *self
+                .prompted_password
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        authentication?;
+
+        let compression =
+            services::verify_services(&mut control, &self.config.client.services).await?;
+        let cancel = CancellationToken::new();
+        let monitor_cancel = cancel.clone();
+        let monitor =
+            tokio::spawn(async move { heartbeat::run_client(&mut control, &monitor_cancel).await });
+        Ok((compression, cancel, monitor))
+    }
+
+    async fn punch_and_connect(&self) -> crate::Result<DirectConnection> {
+        let mut my_nat = self.detect_nat().await?;
+        tracing::info!(
+            nat = ?my_nat.nat_type,
+            public_port = my_nat.public_port,
+            "client NAT detected"
+        );
+        let stun_servers = self.stun_servers();
+
+        // A stable mapping must be measured on the socket that will punch and
+        // then carry QUIC. A separate detection socket would advertise a
+        // different public port on most NATs.
+        let mut punch_socket = None;
+        if my_nat.nat_type == NatType::Cone || my_nat.nat_type == NatType::Open {
+            let (socket, mapped) = holepunch::create_socket(&stun_servers).await?;
+            my_nat = holepunch::nat_info(my_nat.nat_type, mapped);
+            punch_socket = Some(socket);
+        }
+
+        let mut array = None;
+        let mut my_window = PortWindow::NONE;
+        if my_nat.nat_type.is_easy_symmetric() {
+            match holepunch::create_array(&stun_servers).await {
+                Ok((created, window)) => {
+                    array = Some(created);
+                    my_window = window;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not create the punch socket array");
+                }
+            }
+        }
+
+        let signaling = self
+            .node
+            .new_stream_with(
+                self.server,
+                &signaling_protocol(&self.config.common.protocol),
+                f2p_net::RelayPolicy::Any,
+                SIGNAL_TIMEOUT,
+            )
+            .await?;
+        let mut signaling = Box::new(signaling.compat()) as BoxedStream;
+        let transaction: u32 = rand::random();
+        let (reply, _ready) =
+            holepunch::client_exchange(&mut signaling, my_nat, my_window, transaction).await?;
+        tracing::info!(
+            method = ?reply.method,
+            server_nat = ?reply.endpoint.nat_type,
+            server_port = reply.endpoint.public_port,
+            window = ?reply.window,
+            "signaling complete"
+        );
+        if !is_safe_punch_target(
+            reply.endpoint.public_ip,
+            self.config.common.allow_private_punch_targets,
+        ) {
+            return Err(Error::Protocol(
+                "server returned an unsafe punch target".into(),
+            ));
+        }
+
+        let server_nat = NatInfo {
+            nat_type: reply.endpoint.nat_type,
+            public_ip: reply.endpoint.public_ip,
+            public_port: reply.endpoint.public_port,
+        };
+        let server_addr = SocketAddr::new(
+            IpAddr::V4(reply.endpoint.public_ip),
+            reply.endpoint.public_port,
+        );
+
+        let punched = match reply.method {
+            f2p_proto::signal::PunchMethod::ConeToCone => {
+                let socket = punch_socket
+                    .take()
+                    .ok_or_else(|| Error::Protocol("cone-to-cone punch without a socket".into()))?;
+                punch_cone_to_cone(socket, server_addr, transaction, PUNCH_TIMEOUT).await?
+            }
+            f2p_proto::signal::PunchMethod::SymToCone => {
+                if my_nat.nat_type.is_symmetric() {
+                    let listen_index = array
+                        .as_ref()
+                        .and_then(|_| (!my_window.is_none()).then_some(0));
+                    punch_sym_to_cone(array, server_addr, transaction, PUNCH_TIMEOUT, listen_index)
+                        .await?
+                } else {
+                    let socket = punch_socket.take().ok_or_else(|| {
+                        Error::Protocol("cone side of the punch without a socket".into())
+                    })?;
+                    punch_cone_to_sym(
+                        socket,
+                        server_addr,
+                        reply.window,
+                        server_nat.nat_type == NatType::SymmetricEasyInc,
+                        transaction,
+                        PUNCH_TIMEOUT,
+                    )
+                    .await?
+                }
+            }
+            f2p_proto::signal::PunchMethod::EasySymToEasySym => {
+                let array = array.ok_or_else(|| {
+                    Error::Protocol("easy-symmetric punch without a socket array".into())
+                })?;
+                let listen_index = (!my_window.is_none()).then_some(0);
+                punch_both_easy_with_budget(
+                    array,
+                    server_nat.public_ip,
+                    server_nat.public_port,
+                    server_nat.nat_type == NatType::SymmetricEasyInc,
+                    reply.window,
+                    transaction,
+                    PUNCH_TIMEOUT,
+                    listen_index,
+                    MAX_PUNCH_DATAGRAMS,
+                )
+                .await?
+            }
+            f2p_proto::signal::PunchMethod::None => {
+                return Err(Error::Protocol("server chose no punch method".into()));
+            }
+        };
+
+        let endpoint = Arc::new(DirectEndpoint::dial(punched.socket)?);
+        let connection = endpoint.connect(punched.remote, reply.token).await?;
+        tracing::info!("direct QUIC connection established");
+        Ok(DirectConnection {
+            connection,
+            endpoint,
+        })
+    }
+
+    async fn detect_nat(&self) -> crate::Result<NatInfo> {
+        if let Some(info) = *self.nat.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(info);
+        }
+        let info = holepunch::detect_nat(&self.config).await?;
+        *self.nat.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+        Ok(info)
+    }
+
+    fn stun_servers(&self) -> Vec<String> {
+        holepunch::stun_servers(&self.config)
+    }
+
+    /// Connects, starts the local listeners, and reconnects when the control
+    /// session ends. Runs until [`Client::cancel`].
+    pub async fn run(self) -> crate::Result<()> {
+        let current: CurrentSession = Arc::new(Mutex::new(None));
+        let mut listeners: Option<Vec<JoinHandle<()>>> = None;
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let mut delay = INITIAL_BACKOFF;
+            if self.cancel.is_cancelled() {
+                abort_listeners(&mut listeners);
+                return Ok(());
+            }
+            let attempt = tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    abort_listeners(&mut listeners);
+                    return Ok(());
+                }
+                result = self.connect_once() => result,
+            };
+            match attempt {
+                Ok(session) => {
+                    backoff = INITIAL_BACKOFF;
+                    let session = Arc::new(session);
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+                    if listeners.is_none() {
+                        match Self::start_listeners(
+                            &self.config.client.services,
+                            &current,
+                            &self.cancel,
+                            &self.data_limit,
+                        )
+                        .await
+                        {
+                            Ok(tasks) => listeners = Some(tasks),
+                            Err(error) => {
+                                session.cancel();
+                                let _ = session.wait_closed().await;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => {
+                            *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            session.cancel();
+                            let _ = session.wait_closed().await;
+                            abort_listeners(&mut listeners);
+                            return Ok(());
+                        }
+                        result = session.wait_closed() => {
+                            if let Err(error) = result {
+                                tracing::warn!(%error, "control session ended");
+                                if matches!(error, Error::ServerShutdown(_)) {
+                                    delay = SERVER_SHUTDOWN_DELAY;
+                                }
+                            }
+                        }
+                    }
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    session.cancel();
+                }
+                Err(error) => {
+                    // Only interactive users can correct a rejected password on retry.
+                    let rejected = matches!(&error, Error::Authentication(_))
+                        && self.configured_password().is_some();
+                    if rejected
+                        || matches!(
+                            &error,
+                            Error::Service { .. }
+                                | Error::PasswordRequired
+                                | Error::InvalidAddress(_)
+                        )
+                    {
+                        abort_listeners(&mut listeners);
+                        return Err(error);
+                    }
+                    delay = if matches!(&error, Error::ServerShutdown(_)) {
+                        SERVER_SHUTDOWN_DELAY
+                    } else {
+                        let current = backoff;
+                        backoff = (backoff * 3 / 2).min(MAX_BACKOFF);
+                        current
+                    };
+                    tracing::warn!(%error, ?delay, "connection attempt failed");
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => {
+                            *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            abort_listeners(&mut listeners);
+                            return Ok(());
+                        }
+                        _ = sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    abort_listeners(&mut listeners);
+                    return Ok(());
+                }
+                _ = sleep(delay) => {}
+            }
+        }
+    }
+
+    async fn start_listeners(
+        services: &[LocalServiceConfig],
+        current: &CurrentSession,
+        cancel: &CancellationToken,
+        data_limit: &Arc<Semaphore>,
+    ) -> crate::Result<Vec<JoinHandle<()>>> {
+        let mut tasks = Vec::new();
+        let mut bind_error = None;
+        for service in services.iter().filter(|s| s.enabled) {
+            for protocol in &service.protocol {
+                if protocol == "tcp" {
+                    match TcpListener::bind(&service.local).await {
+                        Ok(listener) => {
+                            tracing::info!(
+                                service = service.name,
+                                local = service.local,
+                                "local TCP listener started"
+                            );
+                            tasks.push(spawn_tcp_listener(
+                                listener,
+                                service.clone(),
+                                current.clone(),
+                                cancel.clone(),
+                                data_limit.clone(),
+                            ));
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                service = service.name,
+                                local = service.local,
+                                %error,
+                                "could not bind the local TCP listener"
+                            );
+                            bind_error = Some(error);
+                        }
+                    }
+                } else if protocol == "udp" {
+                    match tokio::net::UdpSocket::bind(&service.local).await {
+                        Ok(socket) => {
+                            tracing::info!(
+                                service = service.name,
+                                local = service.local,
+                                "local UDP listener started"
+                            );
+                            tasks.push(crate::udp_forward::spawn_udp_listener(
+                                socket,
+                                service.clone(),
+                                current.clone(),
+                                cancel.clone(),
+                                data_limit.clone(),
+                            ));
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                service = service.name,
+                                local = service.local,
+                                %error,
+                                "could not bind the local UDP listener"
+                            );
+                            bind_error = Some(error);
+                        }
+                    }
+                } else {
+                    tracing::warn!(service = service.name, protocol, "unknown protocol");
+                }
+            }
+        }
+        // Listeners survive reconnects, so an empty set won't recover by itself.
+        if tasks.is_empty() {
+            if let Some(error) = bind_error {
+                return Err(Error::NoLocalListeners(error));
+            }
+            tracing::warn!("no client services enabled; set enabled = true to forward a service");
+        }
+        Ok(tasks)
+    }
+}
+
+/// An authenticated control session. Opening a data stream never uses a relay.
+pub struct Session {
+    transport: Transport,
+    compression: Arc<HashMap<(String, String), bool>>,
+    params: f2p_proto::zstd_frame::ZstdParams,
+    cancel: CancellationToken,
+    monitor: tokio::sync::Mutex<Option<JoinHandle<crate::Result<()>>>>,
+}
+
+impl Session {
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Waits for the control monitor. It returns when the heartbeat fails,
+    /// the server shuts down, or the session is cancelled.
+    pub async fn wait_closed(&self) -> crate::Result<()> {
+        // A select! branch may drop this future during shutdown. Keep the
+        // handle in the session until the monitor actually finishes.
+        let mut slot = self.monitor.lock().await;
+        let monitor = slot
+            .as_mut()
+            .ok_or(Error::ControlClosed("the session monitor"))?;
+        let result = monitor.await;
+        slot.take();
+        result.map_err(|error| Error::Protocol(format!("control task failed: {error}")))?
+    }
+
+    pub async fn open_data_stream(
+        &self,
+        service: &LocalServiceConfig,
+        protocol: &str,
+    ) -> crate::Result<DataStream> {
+        // A replaced session must release its TCP/UDP permits even if the
+        // remote peer stopped responding during stream negotiation.
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(Error::ControlClosed("data stream setup")),
+            result = self.negotiate_data_stream(service, protocol) => result,
+        }
+    }
+
+    async fn negotiate_data_stream(
+        &self,
+        service: &LocalServiceConfig,
+        protocol: &str,
+    ) -> crate::Result<DataStream> {
+        let compress = self
+            .compression
+            .get(&(service.name.clone(), protocol.to_string()))
+            .copied()
+            .unwrap_or(false);
+
+        let raw: BoxedStream = match &self.transport {
+            Transport::Libp2p { node, server, base } => {
+                let protocol_id = if compress {
+                    data_zstd_protocol(base)
+                } else {
+                    data_protocol(base)
+                };
+                let stream = node
+                    .new_stream_with(
+                        *server,
+                        &protocol_id,
+                        f2p_net::RelayPolicy::Direct,
+                        CONTROL_TIMEOUT,
+                    )
+                    .await?;
+                if let Some(info) = stream.conn_info().await?
+                    && info.relayed
+                {
+                    return Err(Error::RelayOnly);
+                }
+                Box::new(stream.compat())
+            }
+            Transport::Direct { connection, .. } => {
+                let kind = if compress {
+                    STREAM_DATA_ZSTD
+                } else {
+                    STREAM_DATA
+                };
+                Box::new(
+                    tokio::time::timeout(CONTROL_TIMEOUT, open_stream(connection, kind))
+                        .await
+                        .map_err(|_| Error::Timeout("direct data stream"))??,
+                )
+            }
+        };
+
+        let mut data = DataStream::with_compression(raw, compress, self.params);
+        let request = UnifiedMessage {
+            r#type: MessageType::ServiceRequest as i32,
+            ttl_ms: DEFAULT_TTL_MS,
+            service_name: service.name.clone(),
+            protocol: protocol.to_string(),
+            service_password: service.password.as_str().to_owned(),
+            ..UnifiedMessage::default()
+        };
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            write_message(&mut data, &request).await?;
+            data.flush().await?;
+            Ok::<(), Error>(())
+        })
+        .await
+        .map_err(|_| Error::Timeout("data stream service request"))??;
+        let response = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            read_message_limited(&mut data, crate::data::DATA_MESSAGE_LIMIT),
+        )
+        .await
+        .map_err(|_| Error::Timeout("service response"))??;
+        if response.message_type() != Some(MessageType::ServiceResponse) {
+            return Err(Error::Protocol(format!(
+                "expected a service response, got {:?}",
+                response.message_type()
+            )));
+        }
+        if !response.success {
+            return Err(Error::Service {
+                code: response
+                    .error_kind()
+                    .unwrap_or(f2p_proto::ErrorCode::NoError),
+                message: sanitized(&response.message),
+            });
+        }
+        if protocol == "udp" {
+            Ok(data.into_datagram())
+        } else {
+            Ok(data)
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The monitor owns the control stream; cancelling it here lets the
+        // heartbeat send CLIENT_SHUTDOWN instead of leaking the task.
+        self.cancel.cancel();
+    }
+}
+
+fn abort_listeners(listeners: &mut Option<Vec<JoinHandle<()>>>) {
+    if let Some(listeners) = listeners.take() {
+        for listener in listeners {
+            listener.abort();
+        }
+    }
+}
+
+fn is_safe_punch_target(ip: Ipv4Addr, allow_private: bool) -> bool {
+    (allow_private && crate::server::is_private_or_cgnat(ip))
+        || crate::server::is_global_unicast(ip)
+}
+
+fn spawn_tcp_listener(
+    listener: TcpListener,
+    service: LocalServiceConfig,
+    current: CurrentSession,
+    cancel: CancellationToken,
+    limit: Arc<Semaphore>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = cancel.cancelled() => return,
+                accepted = listener.accept() => accepted,
+            };
+            let (connection, _) = match accepted {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(%error, "local TCP accept failed");
+                    continue;
+                }
+            };
+            // Acquire only for an actual connection: an idle listener must
+            // not reserve one of the shared data-stream permits.
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => return,
+                permit = limit.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            let Some(session) = current.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                continue;
+            };
+            let service = service.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let session_cancel = session.cancel_token();
+                match session.open_data_stream(&service, "tcp").await {
+                    Ok(data) => {
+                        tokio::select! {
+                            _ = session_cancel.cancelled() => {}
+                            result = copy_bidirectional_idle(connection, data, DATA_IDLE, TCP_BUFFER_SIZE) => {
+                                if let Err(error) = result {
+                                    tracing::debug!(%error, "forwarded connection ended");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(service = service.name, %error, "data stream failed");
+                    }
+                }
+            });
+        }
+    })
+}
+
+async fn wait_for_direct(node: &f2p_net::Node, peer: f2p_net::PeerId, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if node.is_connected(peer).await.unwrap_or(false)
+            && !node.is_relay_connection(peer).await.unwrap_or(true)
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_binds_are_fatal_only_when_no_listener_started() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut services = vec![LocalServiceConfig {
+            name: "busy".into(),
+            local: occupied.local_addr().unwrap().to_string(),
+            protocol: vec!["tcp".into()],
+            enabled: true,
+            ..Default::default()
+        }];
+        let current = CurrentSession::default();
+        let cancel = CancellationToken::new();
+        let limit = Arc::new(Semaphore::new(1));
+        assert!(matches!(
+            Client::start_listeners(&services, &current, &cancel, &limit).await,
+            Err(Error::NoLocalListeners(_))
+        ));
+        services.push(LocalServiceConfig {
+            name: "available".into(),
+            local: "127.0.0.1:0".into(),
+            protocol: vec!["udp".into()],
+            enabled: true,
+            ..Default::default()
+        });
+        let tasks = Client::start_listeners(&services, &current, &cancel, &limit)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        cancel.cancel();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+}

@@ -1,0 +1,441 @@
+//! AutoRelay: keep a small set of circuit-relay reservations so a node behind
+//! NAT stays reachable.
+//!
+//! The finder is a state machine driven from the actor's tick; rust-libp2p has
+//! no equivalent crate.
+//!
+//! Terminology:
+//!
+//! * **candidate** — a peer we have connected to that speaks circuit v2. Being
+//!   a candidate does not imply the relay will grant a reservation.
+//! * **relay** — a candidate we hold a reservation with.
+//!
+//! The finder stops while the node is publicly reachable and restarts on
+//! `Private`/`Unknown`. AutoNAT reports those transitions through
+//! `Event::StatusChanged`, and the actor maps them here.
+//!
+//! The reservation itself needs no upkeep loop: `libp2p-relay`'s client renews
+//! it before the relay's `renewal_timeout`, so no periodic re-RESERVE is
+//! needed.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use libp2p::{
+    Multiaddr, PeerId, StreamProtocol, Swarm, core::transport::ListenerId, multiaddr::Protocol,
+};
+use tokio::time::Instant;
+
+use crate::behaviour::Behaviour;
+
+/// One peer that speaks circuit v2.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub added: Instant,
+    pub addrs: Vec<Multiaddr>,
+}
+
+/// AutoRelay configuration. [`Config::default`] holds the default values.
+///
+/// The two candidate counts are clamped by the setters, not left as raw
+/// fields: `set_max_candidates(n)` lowers `min_candidates` to `n` when it was
+/// higher, and `set_min_candidates(n)` lowers `n` to `max_candidates` when it
+/// was higher. The invariant is `min_candidates <= max_candidates`, and both
+/// setters preserve it in either direction.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Reservations to hold at once.
+    pub desired_relays: usize,
+    /// How many candidates to gather before committing. Never above
+    /// [`Config::max_candidates`].
+    pub min_candidates: usize,
+    /// Hard cap on the candidate set.
+    pub max_candidates: usize,
+    /// After this long, connect to whatever candidates we have.
+    pub boot_delay: Duration,
+    /// How long to avoid a candidate that refused us.
+    pub backoff: Duration,
+    /// Candidates older than this are dropped.
+    pub max_candidate_age: Duration,
+    /// Minimum spacing between relay searches.
+    pub min_interval: Duration,
+}
+
+impl Config {
+    /// Set the candidate-set cap, lowering `min_candidates` if needed.
+    pub fn set_max_candidates(&mut self, n: usize) {
+        self.max_candidates = n;
+        if self.min_candidates > n {
+            self.min_candidates = n;
+        }
+    }
+
+    /// Set the minimum candidate count, capped at `max_candidates`.
+    pub fn set_min_candidates(&mut self, n: usize) {
+        self.min_candidates = n.min(self.max_candidates);
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            desired_relays: 2,
+            min_candidates: 4,
+            max_candidates: 20,
+            boot_delay: Duration::from_secs(3 * 60),
+            backoff: Duration::from_secs(60 * 60),
+            max_candidate_age: Duration::from_secs(30 * 60),
+            min_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The relay finder state.
+pub(crate) struct AutoRelay {
+    pub config: Config,
+    /// Whether the finder is running. A public node has it stopped: no
+    /// candidate searches, no candidate intake, no reservation attempts.
+    running: bool,
+    /// Candidates seen so far, keyed by peer.
+    candidates: HashMap<PeerId, Candidate>,
+    /// A candidate that failed to reserve is skipped until its entry expires.
+    backoff: HashMap<PeerId, Instant>,
+    /// Peers we hold a reservation with. The addresses are not kept here — the
+    /// swarm reports the `/p2p-circuit` listen address and identify advertises
+    /// it.
+    relays: HashMap<PeerId, ()>,
+    /// Written once at construction. A restart reuses it, so the boot delay
+    /// only ever applies to the first relay this node ever gets.
+    boot_time: Instant,
+    /// Last relay search, for `min_interval`.
+    last_search: Option<Instant>,
+    /// Reservations still waiting for an answer, keyed by listener id. A
+    /// failed reservation closes its listener, which is how the failure is
+    /// observed.
+    pending: HashMap<ListenerId, PeerId>,
+    /// `/p2p-circuit` listen addresses a reservation produced. The swarm's
+    /// listener set has them too, but a listener is removed when the
+    /// reservation ends, so this is what `listen_addrs()` reports without a
+    /// gap while a renewal replaces one.
+    published: Vec<Multiaddr>,
+    /// Backoff-pruning clock, set to the earliest expiry in the map.
+    next_backoff: Instant,
+    /// Candidate-pruning clock, set to the earliest expiry in the map.
+    next_old_candidate_check: Instant,
+}
+
+impl AutoRelay {
+    pub fn new(config: Config, now: Instant) -> Self {
+        // Field assignment on a public struct skips the setters, so the
+        // invariant `min_candidates <= max_candidates` is enforced here, the
+        // one place the config is consumed.
+        let config = Config {
+            min_candidates: config.min_candidates.min(config.max_candidates),
+            ..config
+        };
+        Self {
+            next_backoff: now + config.backoff,
+            next_old_candidate_check: now + config.max_candidate_age,
+            config,
+            // The initial reachability state is `Unknown`, and `Unknown`
+            // starts the finder. Starting stopped would mean a node whose
+            // reachability never changes never looks for a relay at all.
+            running: true,
+            candidates: HashMap::new(),
+            backoff: HashMap::new(),
+            relays: HashMap::new(),
+            boot_time: now,
+            last_search: None,
+            pending: HashMap::new(),
+            published: Vec::new(),
+        }
+    }
+
+    /// Driven from the actor's tick.
+    ///
+    /// Only start once enough candidates are known (or the boot delay
+    /// expired), take them one at a time, and stop at `desired_relays`. The
+    /// reservation itself is `Swarm::listen_on` with a `/p2p-circuit` address,
+    /// which `libp2p-relay`'s client transport turns into a RESERVE request.
+    pub fn step(&mut self, swarm: &mut Swarm<Behaviour>) {
+        // The whole finder stops while Public, so a public node neither
+        // searches nor reserves.
+        if !self.running {
+            return;
+        }
+        let now = Instant::now();
+        self.prune(now);
+        self.want_candidates(swarm, now);
+
+        // Stop at `desired_relays` including the ones in flight; counting only
+        // accepted reservations overshoots by the number started in the
+        // meantime.
+        if self.relays.len() + self.pending.len() >= self.config.desired_relays {
+            return;
+        }
+        if !self.ready_to_reserve(now) {
+            return;
+        }
+
+        // Select every candidate inside `max_candidate_age`, **shuffled**
+        // before use, so the choice of relay varies run to run and across
+        // peers instead of concentrating on whichever peer happens to sort
+        // first.
+        //
+        // Walk that list and start a reservation with each until
+        // `desired_relays` is reached. `Swarm::listen_on` returns as soon as
+        // the listener is created, so the whole pass is synchronous and fits
+        // in one step.
+        let mut candidates: Vec<(PeerId, Vec<Multiaddr>)> = self
+            .candidates
+            .iter()
+            .filter(|(p, c)| {
+                now.duration_since(c.added) < self.config.max_candidate_age
+                    && !self.backoff.contains_key(*p)
+                    && !self.relays.contains_key(*p)
+            })
+            .map(|(p, c)| (*p, c.addrs.clone()))
+            .collect();
+        use rand::seq::SliceRandom;
+        candidates.shuffle(&mut rand::rng());
+        for (peer, addrs) in candidates {
+            if self.relays.len() + self.pending.len() >= self.config.desired_relays {
+                break;
+            }
+            // The relay client transport needs the relay's own address in
+            // front of `/p2p-circuit`, so a candidate that only ever showed us
+            // circuit addresses is unusable.
+            let Some(direct) = addrs
+                .iter()
+                .find(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
+            else {
+                self.candidates.remove(&peer);
+                continue;
+            };
+            let mut listen_addr = direct.clone();
+            listen_addr.push(Protocol::P2p(peer));
+            listen_addr.push(Protocol::P2pCircuit);
+
+            match swarm.listen_on(listen_addr) {
+                Ok(id) => {
+                    self.pending.insert(id, peer);
+                }
+                Err(_) => self.reject_relay(peer, now),
+            }
+        }
+    }
+
+    /// The reservation attempt failed: the candidate is dropped and the peer
+    /// goes on backoff.
+    fn reject_relay(&mut self, peer: PeerId, now: Instant) {
+        self.candidates.remove(&peer);
+        self.backoff.insert(peer, now);
+    }
+
+    /// Keep topping up the candidate set while the node is short of relays.
+    ///
+    /// Candidates come from a discovery query for our own peer ID. There is no
+    /// injection point for an external peer source. The query is the one piece
+    /// of this feature that costs real traffic, so it is gated on
+    /// `min_interval` and on having fewer candidates than `min_candidates`.
+    fn want_candidates(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
+        if self.relays.len() >= self.config.desired_relays {
+            return;
+        }
+        if self.candidates.len() >= self.config.min_candidates {
+            return;
+        }
+        if let Some(t) = self.last_search
+            && now.duration_since(t) < self.config.min_interval
+        {
+            return;
+        }
+        // The lookup reaches the same peers and identify fills in the protocol
+        // list, so it is both the discovery and the connectivity step.
+        let key = swarm.local_peer_id().to_bytes();
+        let _ = swarm.behaviour_mut().kad.get_closest_peers_k(key);
+        self.last_search = Some(now);
+    }
+
+    /// Whether enough candidates exist to start reserving.
+    ///
+    /// The delay applies only while the finder holds **no** relays at all.
+    /// Once one is held, any candidate is taken immediately — a restarted
+    /// finder never waits again.
+    fn ready_to_reserve(&self, now: Instant) -> bool {
+        if self.relays.is_empty()
+            && self.candidates.len() < self.config.min_candidates
+            && now.duration_since(self.boot_time) < self.config.boot_delay
+        {
+            return false;
+        }
+        !self.candidates.is_empty()
+    }
+
+    /// Prune old candidates and expired backoff entries.
+    ///
+    /// Both clocks are re-armed to the *earliest* expiry still in the map, not
+    /// `now + period`, so an entry never outlives its window by more than one
+    /// tick.
+    fn prune(&mut self, now: Instant) {
+        if now >= self.next_old_candidate_check {
+            let age = self.config.max_candidate_age;
+            self.candidates
+                .retain(|_, c| now.duration_since(c.added) < age);
+            self.next_old_candidate_check = self
+                .candidates
+                .values()
+                .map(|c| c.added + age)
+                .min()
+                .unwrap_or(now + age)
+                .max(now);
+        }
+        if now >= self.next_backoff {
+            let backoff = self.config.backoff;
+            self.backoff.retain(|_, t| now.duration_since(*t) < backoff);
+            self.next_backoff = self
+                .backoff
+                .values()
+                .map(|t| *t + backoff)
+                .min()
+                .unwrap_or(now + backoff)
+                .max(now);
+        }
+    }
+
+    /// A peer that speaks circuit v2 is a candidate. identify has already
+    /// delivered the protocol list by the time this runs, so no extra
+    /// connection or wait is needed.
+    ///
+    /// `relayed` is the public-node check: a peer we only reached over a
+    /// circuit is not a usable relay.
+    pub fn on_peer_identified(
+        &mut self,
+        peer: PeerId,
+        addrs: Vec<Multiaddr>,
+        speaks_v2: bool,
+        relayed: bool,
+    ) {
+        if !self.running
+            || !speaks_v2
+            || relayed
+            || self.relays.contains_key(&peer)
+            || self.candidates.contains_key(&peer)
+        {
+            return;
+        }
+        // The candidate map is capped so a long-running node cannot accumulate
+        // every HOP-speaking peer it ever meets.
+        if self.candidates.len() >= self.config.max_candidates {
+            return;
+        }
+        let now = Instant::now();
+        self.candidates
+            .insert(peer, Candidate { added: now, addrs });
+        self.next_old_candidate_check = self
+            .next_old_candidate_check
+            .min(now + self.config.max_candidate_age);
+    }
+
+    /// A reservation was accepted: `NewListenAddr` carried a `/p2p-circuit`
+    /// address on the listener `step` started.
+    ///
+    /// Returns the relay peer so the actor can protect it from trimming.
+    pub fn on_reserved(&mut self, listener: ListenerId, addr: Multiaddr) -> Option<PeerId> {
+        if !self.published.contains(&addr) {
+            self.published.push(addr);
+        }
+        let peer = self.pending.remove(&listener)?;
+        self.candidates.remove(&peer);
+        self.backoff.remove(&peer);
+        self.relays.insert(peer, ());
+        Some(peer)
+    }
+
+    /// Which peer a pending reservation belongs to, for logging before
+    /// [`AutoRelay::on_listener_closed`] drops the entry.
+    pub fn pending_peer(&self, listener: ListenerId) -> Option<PeerId> {
+        self.pending.get(&listener).copied()
+    }
+
+    /// A reservation listener closed before an address was reported.
+    ///
+    /// `libp2p-relay` closes the listener both when a RESERVE is refused and
+    /// when the dial to the relay fails — it does not separate the two. Only a
+    /// refused reservation should back the peer off; a failed connect just
+    /// drops the candidate. Both cases remove the candidate, so the only
+    /// question is whether the peer is benched for an hour.
+    ///
+    /// The relay's client behaviour drops `reservation_addresses` on a dial
+    /// failure but keeps it on a refusal, and neither is observable here.
+    /// Back off only when the peer was actually reachable (we have an
+    /// established connection to it): a connect failure then shows up as
+    /// "not connected" and is retried as soon as the peer source offers it
+    /// again.
+    pub fn on_listener_closed(&mut self, listener: ListenerId, connected: bool) -> Option<PeerId> {
+        let peer = self.pending.remove(&listener)?;
+        self.candidates.remove(&peer);
+        if connected {
+            self.backoff.insert(peer, Instant::now());
+        }
+        Some(peer)
+    }
+
+    /// Losing a relay drops its reservation and its advertised address.
+    ///
+    /// Returns the relay peer when one was actually dropped, so the actor can
+    /// release its connmgr protection.
+    pub fn on_relay_disconnected(&mut self, peer: PeerId) -> bool {
+        if self.relays.remove(&peer).is_none() {
+            return false;
+        }
+        self.published.retain(|a| !contains_peer(a, peer));
+        true
+    }
+
+    /// Handle the two reachability transitions the actor sees.
+    pub fn set_public(&mut self, public: bool) {
+        if public {
+            // The finder stops entirely: no searches, no new candidates, no
+            // reservations. The ones already held stay and keep being
+            // advertised; they are only unadvertised when the relay goes away.
+            //
+            // Stopping only stops the finder; `candidates`, `backoff` and
+            // `relays` all survive, so a later restart reuses them and a
+            // candidate search can be skipped while `min_candidates` are
+            // already held. Clearing them here would re-query and re-dial
+            // peers that are still usable, and would forget a 1 h backoff.
+            self.running = false;
+        } else {
+            // Restarting is idempotent; the boot timer is **not** re-armed —
+            // `boot_time` is written once at construction.
+            self.running = true;
+        }
+    }
+
+    /// The `/p2p-circuit` addresses a reservation produced.
+    pub fn published(&self) -> &[Multiaddr] {
+        &self.published
+    }
+}
+
+/// The connmgr protection tag held on every peer we have a reservation with.
+pub(crate) const AUTORELAY_TAG: &str = "autorelay";
+
+/// Whether an address advertises the given peer, i.e. ends in
+/// `/p2p/<peer>` or `/p2p/<peer>/p2p-circuit`.
+fn contains_peer(addr: &Multiaddr, peer: PeerId) -> bool {
+    addr.iter()
+        .any(|p| matches!(p, Protocol::P2p(id) if id == peer))
+}
+
+/// Whether the peer speaks the circuit-relay v2 HOP protocol, the gate applied
+/// before treating a peer as a candidate.
+pub(crate) fn speaks_relay_v2(protocols: &[StreamProtocol]) -> bool {
+    protocols
+        .iter()
+        .any(|p| p.as_ref() == libp2p::relay::HOP_PROTOCOL_NAME)
+}
+
+#[cfg(test)]
+mod tests;

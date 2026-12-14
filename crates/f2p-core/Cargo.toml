@@ -1,0 +1,19 @@
+[package]
+name = "f2p-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Control sessions, service validation and data forwarding"
+
+[dependencies]
+f2p-config = { path = "../f2p-config" }
+f2p-net = { path = "../f2p-net" }
+f2p-proto = { path = "../f2p-proto" }
+f2p-punch = { path = "../f2p-punch" }
+rand = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tracing = "0.1"
+zstd = "0.13"

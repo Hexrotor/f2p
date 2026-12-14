@@ -1,0 +1,112 @@
+# Configuration
+
+[Quick start](../README.md) · [简体中文](configuration.zh-CN.md)
+
+When running from the extracted directory, replace `f2p` in the commands
+below with `./f2p` on Linux or macOS, or `.\f2p.exe` in Windows PowerShell.
+
+Generate one TOML file per machine with `f2p -g -c server.toml` or `f2p -g -c client.toml`.
+The wizard asks which role to use. The filename does not select the role.
+Generation writes the file and exits. Edit it, then start F2P without `-g`.
+Restart the affected instance after changing its configuration.
+
+Unknown keys are ignored with a warning on load. F2P refuses to rewrite a file
+containing them. Review the warnings before using a command that saves changes.
+
+## Commands
+
+| Command | Effect |
+| --- | --- |
+| `f2p` | Use `config.toml` in the working directory. A missing file starts the wizard. |
+| `f2p client.toml` | Same as `f2p -c client.toml`. |
+| `f2p -g -c server.toml` | Generate a new file and identity. Prompts before overwriting. |
+| `f2p --change-pwd -c server.toml` | Set or change the server password. Answering `n` removes it. |
+| `f2p -r -c server.toml` | Replace the identity. Update every client's `server_id` afterwards. |
+| `f2p -h` / `f2p -V` | Print help or the version. |
+
+## Roles and identity
+
+`is_server = true` selects the server; `false` selects the client. Each peer
+has its own `identity.private_key` and `identity.peer_id`. An empty identity
+is generated and saved on startup. Share only the server's Peer ID.
+
+Set `client.server_id` to that ID. By default, F2P looks up the address in the
+DHT. If you know a reachable address, put `server_addrs` in `[client]`, **before**
+the first `[[client.services]]`. For example, for a server listening on TCP 4001:
+
+```toml
+# Inside [client], alongside server_id
+server_addrs = ["/ip4/192.168.1.10/tcp/4001"]
+```
+
+This replaces the address lookup for this server. It does not disable DHT
+bootstrap or select a private network. Use the actual listening port, not `0`.
+
+## Services
+
+Server service names must be unique, including disabled entries. To forward both
+TCP and UDP for one service, set `protocol = ["tcp", "udp"]` in a single entry.
+
+Repeat `[[server.services]]` and `[[client.services]]` for each mapping.
+See [Forward multiple services](../README.md#forward-multiple-services) for an
+example where only `bedrock` requires a service password and uses both protocols.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Give each server service a unique name. Use the same spelling on the client. |
+| `target` | Server only. Backend address, such as `192.168.1.10:22`. |
+| `local` | Client only. Listen address, such as `127.0.0.1:2222`. A non-loopback address can expose the service to other machines. |
+| `protocol` | `["tcp"]`, `["udp"]` or `["tcp", "udp"]`. The server must offer every requested protocol. |
+| `enabled` | Defaults to `false`. Enable the service on both ends. |
+| `password`, `password_env`, `password_file` | Optional [service password](#passwords). Choose at most one source per entry. Both ends must use the same value. |
+| `compress` | Server service only. Omit to inherit `server.compress`, which defaults to `true`. |
+
+## Passwords
+
+**Connection password.** Run `f2p --change-pwd` with the server configuration.
+The server stores a bcrypt hash in `server.password_hash` (empty means no password).
+The password is limited to 72 bytes. By default, the client prompts only when
+required and keeps the entered password in memory for reconnects, never in TOML.
+
+For unattended use, add **one** of these lines to `[client]`, alongside `server_id`
+and before the first `[[client.services]]`:
+
+```toml
+password_env = "F2P_PASSWORD"      # Name of an environment variable
+# password_file = "secrets/f2p"   # Path relative to this TOML file or absolute
+# password = "<your-password>"    # Plain text in this file
+```
+
+**Service passwords.** Each `[[server.services]]` and `[[client.services]]` entry
+accepts the same three options. For example, `bedrock` can use
+`password_file = "secrets/bedrock"` on one end and `password_env = "BEDROCK_PIN"`
+on the other. The values must match. Omitting all three leaves the service without
+an extra password; it does not inherit the connection password.
+
+F2P reads the process environment (not `.env`) and password files at startup for
+the active mode and enabled services. A password file must be one UTF-8 line,
+at most 4096 bytes including the optional final LF or CRLF. Spaces are preserved.
+Missing or empty external values stop startup. F2P never copies them into TOML.
+Restart after changing a value. Use only trusted configurations and keep them private.
+
+If the server rejects a configured connection password, the client exits with a
+nonzero status without prompting or retrying. An incorrect interactive password
+is cleared so you can try again. Network interruptions still trigger reconnection.
+
+## Shared settings
+
+These keys belong in `[common]`. The client follows the server's compression
+choice for each service.
+
+| Key | Default and use |
+| --- | --- |
+| `protocol` | `f2p-forward/0.2.0`. Both ends must agree. This is not the application version or the service's TCP/UDP list. |
+| `listen` | Generated files listen on IPv4 and IPv6 over TCP and QUIC v1. Port `0` lets the OS choose. These are peer addresses, not service ports. |
+| `log_level` | `info`. Use `debug` temporarily when troubleshooting. |
+| `zstd_level` | `15` (1 to 20). Higher levels use more CPU. |
+| `zstd_min_size_b` | `256` bytes (32 to 2048). Smaller chunks skip compression. |
+| `zstd_chunk_size_kb` | `32` KiB (8 to 128). |
+| `stun_servers` | Public defaults. Provide at least two STUN servers for NAT classification when overriding. |
+| `allow_private_punch_targets` | `false`. Only enable for peers known to share a private network or carrier NAT. |
+
+See [Troubleshooting](troubleshooting.md) for listener and connection problems.

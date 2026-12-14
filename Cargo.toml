@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/f2p-cli",
+    "crates/f2p-config",
+    "crates/f2p-core",
+    "crates/f2p-net",
+    "crates/f2p-p2p",
+    "crates/f2p-proto",
+    "crates/f2p-punch",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+
+# Cargo does not propagate a dependency's `[patch.crates-io]` table. The
+# network crate carries local behaviour patches for these crates, so the
+# workspace root must apply them too.
+[patch.crates-io]
+libp2p-kad = { path = "crates/f2p-p2p/vendor/libp2p-kad" }
+libp2p-dcutr = { path = "crates/f2p-p2p/vendor/libp2p-dcutr" }
+libp2p-identify = { path = "crates/f2p-p2p/vendor/libp2p-identify" }
+libp2p-autonat = { path = "crates/f2p-p2p/vendor/libp2p-autonat" }
+libp2p-quic = { path = "crates/f2p-p2p/vendor/libp2p-quic" }
+libp2p-relay = { path = "crates/f2p-p2p/vendor/libp2p-relay" }
+yamux = { path = "crates/f2p-p2p/vendor/yamux" }
+libp2p-yamux = { path = "crates/f2p-p2p/vendor/libp2p-yamux" }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "z"
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+# The protocol and forwarding hot paths benefit from full optimization while
+# the rest of the dependency tree stays size-oriented.
+[profile.release.package.f2p-proto]
+opt-level = 3
+
+[profile.release.package.f2p-core]
+opt-level = 3
+
+[profile.release.package.f2p-punch]
+opt-level = 3

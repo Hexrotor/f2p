@@ -1,0 +1,55 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Build directory
+build/
+dist/
+/target/
+
+# Configuration files
+*.yaml
+*.yml
+config.toml
+server.toml
+client.toml
+*.pem
+*.key
+!example.yaml
+!/.github/workflows/*.yml
+!/.github/workflows/*.yaml
+!/.github/ISSUE_TEMPLATE/*.yml
+
+# Output of the coverage tool
+*.out
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Log files
+*.log
+
+# Temporary files
+*.tmp
+*.temp
+
+# Release archives
+*.zip
+*.tar.gz
+*.tar.bz2

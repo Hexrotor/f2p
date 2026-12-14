@@ -1,0 +1,19 @@
+[package]
+name = "f2p-punch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "STUN, NAT classification and UDP hole-punch primitives"
+
+[dependencies]
+aws-lc-rs = "1"
+f2p-proto = { path = "../f2p-proto" }
+futures = "0.3"
+quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
+rand = "0.10"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+tracing = "0.1"

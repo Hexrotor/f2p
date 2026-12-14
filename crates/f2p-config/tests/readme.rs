@@ -1,0 +1,48 @@
+use f2p_config::{CommonConfig, Config};
+
+fn examples(readme: &str) -> Vec<Config> {
+    readme
+        .split("```toml")
+        .skip(1)
+        .map(|block| {
+            let (text, _) = block.split_once("```").expect("unclosed TOML example");
+            // The loader fills in missing zstd settings. The examples must show them.
+            let raw: toml::Value = toml::from_str(text).unwrap();
+            for key in ["zstd_level", "zstd_min_size_b", "zstd_chunk_size_kb"] {
+                assert!(raw["common"].get(key).is_some(), "missing common.{key}");
+            }
+            let config = Config::from_toml(text).unwrap();
+            assert!(config.unknown_keys.is_empty());
+            assert_eq!(config.common, CommonConfig::for_generation());
+            config
+        })
+        .collect()
+}
+
+#[test]
+fn readmes_describe_the_same_working_pair() {
+    let mut configs = examples(include_str!("../../../README.md"));
+    assert_eq!(configs, examples(include_str!("../../../README_zh-cn.md")));
+    let [server, client] = configs.as_mut_slice() else {
+        panic!("expected one server and one client configuration");
+    };
+    assert!(server.is_server && !client.is_server);
+    server.prepare().unwrap();
+    assert_eq!(client.client.server_id, "<server-peer-id>");
+    client.client.server_id.clone_from(&server.identity.peer_id);
+    client.prepare().unwrap();
+
+    let services = &server.server.services;
+    assert_eq!(services.len(), 2);
+    assert_eq!(client.client.services.len(), services.len());
+    for local in &client.client.services {
+        let remote = services.iter().find(|s| s.name == local.name).unwrap();
+        assert!(local.enabled && remote.enabled);
+        assert_eq!(local.protocol, remote.protocol);
+        assert_eq!(local.password, remote.password);
+    }
+    let game = services.iter().find(|s| s.name == "bedrock").unwrap();
+    assert_eq!(game.protocol, ["tcp", "udp"]);
+    assert!(!game.password.is_empty());
+    assert_eq!(game.compress, Some(false));
+}

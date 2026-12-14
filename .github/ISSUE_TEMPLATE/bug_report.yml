@@ -1,0 +1,37 @@
+name: Bug report
+description: Report unexpected behavior in F2P
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste complete configurations, private keys, passwords or hashes.
+        For sensitive issues, follow the [security policy](https://github.com/Hexrotor/f2p/security/policy).
+  - type: input
+    id: client
+    attributes:
+      label: F2P version and operating system
+      description: Include the output of f2p -V and the mode you used (is_server = true or false).
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: F2P version and operating system on the other peer, if applicable
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Specify TCP, UDP or both. Describe the network layout without identifying addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log excerpts (redacted)
+      render: text

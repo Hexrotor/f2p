@@ -1,0 +1,25 @@
+[package]
+name = "f2p-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line entry point for f2p"
+
+[[bin]]
+name = "f2p"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+f2p-config = { path = "../f2p-config" }
+f2p-core = { path = "../f2p-core" }
+f2p-net = { path = "../f2p-net" }
+rpassword = "7"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Prebuilt AWS-LC assembly avoids the assembler toolchain on release builds.
+# The feature unifies with quinn/libp2p-tls's copy.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+aws-lc-sys = { version = "0.48", features = ["prebuilt-nasm"] }

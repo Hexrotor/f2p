@@ -1,0 +1,16 @@
+[package]
+name = "f2p-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "f2p configuration schema, identity handling and password verification"
+
+[dependencies]
+base64 = "0.22"
+bcrypt = "0.17"
+libp2p-identity = { version = "0.3", features = ["ed25519", "peerid", "rand"] }
+serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1"
+thiserror = "2"
+toml = "1"
+tracing = "0.1"
