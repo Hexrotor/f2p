@@ -74,7 +74,11 @@ impl Upnp {
             .ok()?
             .ok()?;
         let device_addr = gateway.addr.ip();
-        let ext_addr = gateway.get_external_ip().ok();
+        let ext_gateway = gateway.clone();
+        let ext_addr = tokio::task::spawn_blocking(move || ext_gateway.get_external_ip())
+            .await
+            .ok()
+            .and_then(Result::ok);
         Some(Self {
             gateway: Arc::new(gateway),
             ports: Arc::new(Mutex::new(HashMap::new())),

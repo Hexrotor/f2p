@@ -189,7 +189,12 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(run(prepared, server_addrs))
+    let outcome = runtime.block_on(run(prepared, server_addrs));
+    // Graceful shutdown already finished inside `run`. Background workers may
+    // still be parked in uncancellable third-party blocking calls such as UPnP
+    // gateway discovery; do not let Runtime::drop wait for them.
+    runtime.shutdown_background();
+    outcome
 }
 
 async fn run(
@@ -226,7 +231,10 @@ async fn run(
                 anyhow::bail!("no configured listen address could be bound");
             }
             if !addresses.is_empty() {
-                tracing::info!(addresses = ?addresses, "Server listening on");
+                tracing::info!(
+                    addresses = ?f2p_net::short_multiaddrs(&addresses),
+                    "Server listening on"
+                );
             }
             wait_for_dht_routing_table(&node).await;
             Ok::<(), anyhow::Error>(())
@@ -385,7 +393,7 @@ fn spawn_relay_watcher(node: Node) -> tokio::task::JoinHandle<()> {
                 .chain(host.iter())
                 .find(|address| address.to_string().contains("p2p-circuit"))
             {
-                let address = address.to_string();
+                let address = f2p_net::short_multiaddr(address);
                 logging::status_line(&format!(
                     "Relay circuit reserved: {}",
                     logging::escape_controls(&address)

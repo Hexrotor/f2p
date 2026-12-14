@@ -216,22 +216,10 @@ fn level_style(level: Level) -> (&'static str, u8) {
     }
 }
 
-fn is_unsafe_format_char(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
-
 pub(crate) fn escape_controls(text: &str) -> Cow<'_, str> {
-    if !text
-        .chars()
-        .any(|character| character.is_control() || is_unsafe_format_char(character))
-    {
+    if !text.chars().any(|character| {
+        character.is_control() || f2p_core::error::is_unsafe_format_character(character)
+    }) {
         return Cow::Borrowed(text);
     }
     let mut escaped = String::with_capacity(text.len());
@@ -240,7 +228,7 @@ pub(crate) fn escape_controls(text: &str) -> Cow<'_, str> {
             for escaped_char in character.escape_default() {
                 escaped.push(escaped_char);
             }
-        } else if is_unsafe_format_char(character) {
+        } else if f2p_core::error::is_unsafe_format_character(character) {
             let _ = write!(escaped, "\\u{{{:x}}}", character as u32);
         } else {
             escaped.push(character);
@@ -447,15 +435,14 @@ mod tests {
         let line = render_line(
             "2026-12-15 12:34:56 +08:00",
             Level::WARN,
-            "remote\r\nmessage\u{202e}",
+            "remote\r\nmessage\u{202e}\u{00ad}\u{e0001}",
             &attrs,
             false,
         );
-        assert!(
-            line.chars()
-                .all(|character| !character.is_control() && !is_unsafe_format_char(character))
-        );
-        assert!(line.contains("remote\\r\\nmessage\\u{202e}"));
+        assert!(line.chars().all(|character| {
+            !character.is_control() && !f2p_core::error::is_unsafe_format_character(character)
+        }));
+        assert!(line.contains("remote\\r\\nmessage\\u{202e}\\u{ad}\\u{e0001}"));
         assert!(line.contains("ok\\n\\u{1b}[31mfake\\rline"));
     }
 
