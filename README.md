@@ -25,10 +25,14 @@ for your platform:
 | Platform | Archive filename suffix | Start command |
 | --- | --- | --- |
 | Linux x86-64 | `linux_amd64.tar.gz` | `./f2p` |
+| Linux ARM64 | `linux_arm64.tar.gz` | `./f2p` |
+| Linux ARMv7 (hard-float) | `linux_armv7.tar.gz` | `./f2p` |
+| Android ARM64 | `android_arm64.tar.gz` | `./f2p` |
+| Android ARMv7 | `android_armv7.tar.gz` | `./f2p` |
 | macOS on Apple silicon | `darwin_arm64.tar.gz` | `./f2p` |
 | Windows x64 | `windows_amd64.zip` | `.\f2p.exe` (PowerShell) |
 
-On Linux and macOS, run `chmod +x ./f2p` first if the file lacks execute permission.
+The Android archives contain a command-line executable, not an APK. Extract them in a terminal app's home directory. On Linux, Android and macOS, run `chmod +x ./f2p` if needed.
 
 > F2P was rewritten in Rust in version 0.3. If you're using 0.2.x or earlier,
 > we recommend upgrading both the server and client to the latest release and

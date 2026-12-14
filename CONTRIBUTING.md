@@ -43,9 +43,10 @@ the patch. Check the workspace patches, lockfile and [notices](third_party/NOTIC
 
 ## Checking a release build
 
-A manual run of the `release` workflow produces `dev` archives without
-publishing. Check each archive on its target platform: run `f2p -V`, follow
-the [usage example](README.md#usage) and verify that the included guides open offline.
+CI builds and tests Linux x86-64, Windows x64 and macOS ARM64 natively.
+It also cross-compiles Linux and Android for ARM64 and ARMv7. These four
+archives are available as CI artifacts; the runner does not execute them.
+
 Before tagging a release, add `.github/releases/v<version>.md` with the
 English and Chinese release notes. Only a pushed tag matching the workspace
 version can publish a release. The workflow uses that file as the release body.
@@ -55,7 +56,7 @@ use Python 3.10 or later. For example, on Linux x86-64:
 
 ```sh
 cargo build --release --locked -p f2p-cli --target x86_64-unknown-linux-gnu
-python3 scripts/package-release.py x86_64-unknown-linux-gnu dev
+python3 scripts/package-release.py x86_64-unknown-linux-gnu v0.3.0
 ```
 
 The archive in `dist/` includes a `third_party/DEPENDENCIES.txt` generated

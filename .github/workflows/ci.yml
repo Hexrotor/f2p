@@ -61,3 +61,70 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+  cross:
+    name: ${{ matrix.platform }} cross-build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux arm64
+            target: aarch64-unknown-linux-gnu
+            gcc: aarch64-linux-gnu
+          - platform: Linux armv7
+            target: armv7-unknown-linux-gnueabihf
+            gcc: arm-linux-gnueabihf
+          - platform: Android arm64
+            target: aarch64-linux-android
+          - platform: Android armv7
+            target: armv7-linux-androideabi
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux cross-compiler
+        if: matrix.gcc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-${{ matrix.gcc }} g++-${{ matrix.gcc }}
+
+      - name: Build and package
+        shell: bash
+        run: |
+          key=${TARGET//-/_}
+          if [[ $TARGET == *android* ]]; then
+            bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            triple=${TARGET/armv7-/armv7a-}
+            cc="$bin/${triple}21-clang"
+            cxx="$cc++"
+            ar="$bin/llvm-ar"
+          else
+            cc=${{ matrix.gcc }}-gcc
+            cxx=${{ matrix.gcc }}-g++
+            ar=${{ matrix.gcc }}-ar
+          fi
+          export "CC_$key=$cc" "CXX_$key=$cxx" "AR_$key=$ar"
+          export "CARGO_TARGET_${key^^}_LINKER=$cc"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$HOME/.rustup=/rust --remap-path-prefix=$HOME/.cargo/registry=/cargo/registry --remap-path-prefix=$GITHUB_WORKSPACE=."
+          export CFLAGS="-ffile-prefix-map=$HOME/.cargo/registry=/cargo/registry -ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$HOME=/build"
+          export CXXFLAGS="$CFLAGS"
+          cargo build --release --locked -p f2p-cli --target "$TARGET"
+          python3 scripts/check-release-paths.py "target/$TARGET/release/f2p" "$GITHUB_WORKSPACE" "$HOME"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/package-release.py "$TARGET" "v$version"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: f2p-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

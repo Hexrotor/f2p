@@ -130,6 +130,10 @@ jobs:
         run: |
           archives=(
             "f2p_${GITHUB_REF_NAME}_linux_amd64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_arm64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_armv7.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_android_arm64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_android_armv7.tar.gz"
             "f2p_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"
             "f2p_${GITHUB_REF_NAME}_windows_amd64.zip"
           )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the native f2p release binary, guides and target-specific notices."""
+"""Package an f2p release binary, guides and target-specific notices."""
 
 import argparse
 import json
@@ -10,7 +10,15 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+CROSS_TARGETS = {
+    "aarch64-unknown-linux-gnu": "linux_arm64",
+    "armv7-unknown-linux-gnueabihf": "linux_armv7",
+    "aarch64-linux-android": "android_arm64",
+    "armv7-linux-androideabi": "android_armv7",
+}
+
 TARGETS = {
+    **CROSS_TARGETS,
     "x86_64-unknown-linux-gnu": "linux_amd64",
     "x86_64-pc-windows-msvc": "windows_amd64",
     "aarch64-apple-darwin": "darwin_arm64",
@@ -98,9 +106,19 @@ def notices(target):
 def package(target, version):
     windows = target == "x86_64-pc-windows-msvc"
     binary = Path("target", target, "release", "f2p.exe" if windows else "f2p")
-    actual = subprocess.check_output([str(binary), "-V"], text=True).strip()
+    if not binary.is_file():
+        raise FileNotFoundError(binary)
+    if target in CROSS_TARGETS:
+        # Cross builds cannot run on the packaging host.
+        metadata = json.loads(subprocess.check_output([
+            "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+        ]))
+        cli = next(p for p in metadata["packages"] if p["name"] == "f2p-cli")
+        actual = "f2p " + cli["version"]
+    else:
+        actual = subprocess.check_output([str(binary), "-V"], text=True).strip()
     if not actual.startswith("f2p ") or version != "v" + actual[4:]:
-        raise ValueError(f"Unexpected binary version: {actual!r} for {version!r}")
+        raise ValueError(f"Unexpected package version: {actual!r} for {version!r}")
     base = f"f2p_{version}_{TARGETS[target]}"
     output = Path("dist", base + (".zip" if windows else ".tar.gz"))
     output.parent.mkdir(exist_ok=True)
@@ -135,6 +153,6 @@ def package(target, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("version", help="version tag matching f2p -V (e.g. v0.3.0)")
+    parser.add_argument("version", help="version tag matching f2p-cli (e.g. v0.3.0)")
     args = parser.parse_args()
     package(args.target, args.version)

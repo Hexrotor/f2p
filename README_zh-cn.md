@@ -18,10 +18,14 @@ F2P 是一个基于 libp2p 的远程端口转发工具，支持 TCP 和 UDP。F2
 | 系统与架构 | 压缩包文件名后缀 | 启动命令 |
 | --- | --- | --- |
 | Linux x86-64 | `linux_amd64.tar.gz` | `./f2p` |
+| Linux ARM64 | `linux_arm64.tar.gz` | `./f2p` |
+| Linux ARMv7（硬浮点） | `linux_armv7.tar.gz` | `./f2p` |
+| Android ARM64 | `android_arm64.tar.gz` | `./f2p` |
+| Android ARMv7 | `android_armv7.tar.gz` | `./f2p` |
 | macOS Apple 芯片 | `darwin_arm64.tar.gz` | `./f2p` |
 | Windows x64 | `windows_amd64.zip` | `.\f2p.exe`（PowerShell） |
 
-Linux 和 macOS 下若文件缺少执行权限，先运行 `chmod +x ./f2p`。
+Android 压缩包内是命令行程序，不是 APK，请在终端应用的主目录中解压。Linux、Android 和 macOS 下若缺少执行权限，先运行 `chmod +x ./f2p`。
 
 > F2P 自 0.3 起已用 Rust 重写。若仍在使用 0.2.x 或更早版本，建议将服务端和客户端一起升级到最新版，并重新生成配置。
 
