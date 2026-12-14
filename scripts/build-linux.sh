@@ -27,7 +27,8 @@ build() (
     *android*)
       bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
       triple=${target/armv7-/armv7a-}
-      cc="$bin/${triple}21-clang"
+      # Android's libc provides getifaddrs and freeifaddrs starting at API 24.
+      cc="$bin/${triple}24-clang"
       cxx="${cc}++"
       ar="$bin/llvm-ar"
       ;;
