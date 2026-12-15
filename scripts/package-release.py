@@ -13,6 +13,9 @@ from pathlib import Path
 CROSS_TARGETS = {
     "aarch64-unknown-linux-gnu": "linux_arm64",
     "armv7-unknown-linux-gnueabihf": "linux_armv7",
+    "x86_64-unknown-linux-musl": "linux_amd64_static",
+    "aarch64-unknown-linux-musl": "linux_arm64_static",
+    "armv7-unknown-linux-musleabihf": "linux_armv7_static",
     "aarch64-linux-android": "android_arm64",
     "armv7-linux-androideabi": "android_armv7",
 }
@@ -98,6 +101,13 @@ def notices(target):
                 lines.append("Authors: " + ", ".join(package["authors"]))
             lines.append("See the corresponding license in third_party/.")
         lines.append("")
+    if "-musl" in target:
+        lines.extend([
+            "musl libc | MIT",
+            "Source: https://musl.libc.org/",
+            "See third_party/LICENSE-musl.",
+            "",
+        ])
     for text, sources in texts.items():
         lines.extend(["=" * 72, *sources, "", text, ""])
     return "\n".join(lines)

@@ -14,7 +14,9 @@ use the MSVC toolchain. From the workspace root, run:
 cargo build --release --locked -p f2p-cli
 ```
 
-The executable is `target/release/f2p` (`f2p.exe` on Windows).
+The executable is `target/release/f2p` (`f2p.exe` on Windows). Windows release
+builds use the static C runtime; Linux release archives include both the
+standard glibc builds and statically linked musl builds.
 
 ## Working on the code
 
@@ -45,13 +47,14 @@ the patch. Check the workspace patches, lockfile and [notices](third_party/NOTIC
 
 CI builds and tests Linux x86-64, Windows x64 and macOS ARM64 natively.
 The same Ubuntu runner cross-compiles Linux and Android for ARM64 and ARMv7
-without executing the cross-built binaries. CI does not package releases.
+without executing the cross-built binaries, and builds statically linked musl
+Linux binaries for x86-64, ARM64 and ARMv7. CI does not package releases.
 
 Before tagging a release, add `.github/releases/v<version>.md` with the
 English and Chinese release notes. Only a pushed tag matching the workspace
 version can publish a release. The workflow uses that file as the release body.
-After CI passes, three release builders produce seven archives: five on Ubuntu
-and one each on Windows and macOS. The publish job checksums all seven.
+After CI passes, three release builders produce ten archives: eight on Ubuntu
+and one each on Windows and macOS. The publish job checksums all ten.
 
 To reproduce a package locally, build for the native target explicitly and
 use Python 3.10 or later. For example, on Linux x86-64:

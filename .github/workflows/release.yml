@@ -64,6 +64,13 @@ jobs:
           key: release-${{ runner.os }}
           cache-targets: ${{ runner.os != 'Linux' }}
 
+      - name: Cache musl cross toolchains
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/f2p-musl-cross
+          key: musl-cross-toolchains-v2
+
       - name: Build (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -86,7 +93,7 @@ jobs:
         run: |
           $workspace = $env:GITHUB_WORKSPACE
           $userHome = $env:USERPROFILE
-          $env:RUSTFLAGS = "--remap-path-prefix=$userHome=/build --remap-path-prefix=$userHome\.rustup=/rust --remap-path-prefix=$userHome\.cargo\registry=/cargo/registry --remap-path-prefix=$workspace=."
+          $env:RUSTFLAGS = "--remap-path-prefix=$userHome=/build --remap-path-prefix=$userHome\.rustup=/rust --remap-path-prefix=$userHome\.cargo\registry=/cargo/registry --remap-path-prefix=$workspace=. -C target-feature=+crt-static"
           # MSVC has no -ffile-prefix-map; /d1trimfile removes the builder's
           # home prefix from __FILE__ strings in the C dependencies.
           $env:CL = "/d1trimfile:$userHome"
@@ -139,6 +146,9 @@ jobs:
             "f2p_${GITHUB_REF_NAME}_linux_amd64.tar.gz"
             "f2p_${GITHUB_REF_NAME}_linux_arm64.tar.gz"
             "f2p_${GITHUB_REF_NAME}_linux_armv7.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_amd64_static.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_arm64_static.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_armv7_static.tar.gz"
             "f2p_${GITHUB_REF_NAME}_android_arm64.tar.gz"
             "f2p_${GITHUB_REF_NAME}_android_armv7.tar.gz"
             "f2p_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"

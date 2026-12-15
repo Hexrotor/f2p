@@ -13,6 +13,10 @@ in that list and the accompanying `LICENSE-MIT` and `LICENSE-APACHE` texts.
 The source for unmodified registry dependencies, including the MPL-2.0
 component `attohttpc`, is available from the versioned crates.io links there.
 
+Static Linux builds link musl libc under the MIT license. Its copyright and
+license text is in [LICENSE-musl](LICENSE-musl), included in release archives
+as `third_party/LICENSE-musl`.
+
 ## Vendored and patched crates
 
 The following sources are maintained under `crates/f2p-p2p/vendor/` with

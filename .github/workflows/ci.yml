@@ -50,6 +50,13 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Cross-compile Linux and Android (ARM64 and ARMv7)
+      - name: Cache musl cross toolchains
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/f2p-musl-cross
+          key: musl-cross-toolchains-v2
+
+      - name: Cross-compile Linux, Android and static Linux
         if: runner.os == 'Linux'
         run: bash scripts/build-linux.sh ci
