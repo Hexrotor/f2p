@@ -30,6 +30,7 @@ notices are retained in the source files.
 | libp2p-quic | 0.14.0 | MIT |
 | libp2p-relay | 0.22.0 | MIT |
 | libp2p-tcp | 0.45.0 | MIT |
+| libp2p-dns | 0.45.0 | MIT |
 | yamux | 0.14.1 | Apache-2.0 OR MIT |
 | libp2p-yamux | 0.48.0 | MIT |
 
