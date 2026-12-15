@@ -39,9 +39,8 @@ F2P 采用 C/S 架构（客户端/服务端模式）。服务端需要与被转�
 
 ### 命令参数
 
-> f2p -h
-
 ```
+f2p -h
 Forward TCP and UDP services over a peer-to-peer connection
 
 Usage: f2p [OPTIONS] [CONFIG_FILE]

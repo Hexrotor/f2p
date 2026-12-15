@@ -80,9 +80,8 @@ For first-time setup, run `f2p` on the server host first. Answer `y` to `Are you
 
 ### Command line
 
-> f2p -h
-
 ```
+f2p -h
 Forward TCP and UDP services over a peer-to-peer connection
 
 Usage: f2p [OPTIONS] [CONFIG_FILE]
