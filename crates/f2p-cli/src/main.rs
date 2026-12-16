@@ -183,8 +183,14 @@ fn main() -> Result<()> {
     let mut config =
         Config::load(&path).with_context(|| format!("could not load {}", path.display()))?;
     logging::init(config.common.effective_log_level());
+    for key in &config.removed_keys {
+        tracing::warn!(
+            key = %key,
+            "common.protocol is no longer supported and is ignored; the wire protocol is built into the program"
+        );
+    }
     for key in &config.unknown_keys {
-        eprintln!("warning: ignoring unknown configuration key: {key}");
+        tracing::warn!(key = %key, "ignoring an unknown configuration key");
     }
 
     if args.change_password {

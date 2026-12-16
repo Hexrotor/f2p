@@ -42,6 +42,11 @@ const MAX_ZSTD_CHUNK_KB: i32 = 128;
 pub const MAX_SERVICE_NAME_CHARS: usize = 64;
 pub const MAX_HOST_PORT_CHARS: usize = 128;
 
+/// Whether an unknown-key path refers to the retired `common.protocol` key.
+fn is_removed_protocol_key(key: &str) -> bool {
+    key == "common.protocol"
+}
+
 /// Checks a service name shared by server and client entries. Names are ASCII
 /// identifiers: A-Z or a-z followed by A-Z, a-z, 0-9, '.', '_' or '-'.
 pub fn service_name_error(name: &str) -> Option<&'static str> {
@@ -271,9 +276,6 @@ fn decorate_toml(body: &str, is_server: bool) -> String {
                 (ConfigSection::ServerService | ConfigSection::ClientService, "password") => {
                     "# Plaintext service password; keep this file private, or use password_env/password_file instead."
                 }
-                (ConfigSection::Common, "protocol") => {
-                    "# Wire protocol name; both ends must match. Not the service protocol list."
-                }
                 _ => "",
             };
             if !comment.is_empty() {
@@ -359,10 +361,29 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
         let raw: toml::Value = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         let (mut config, unknown): (Self, Vec<String>) = parse_toml_tracked(text)?;
-        for key in &unknown {
-            tracing::warn!(key = %key, "ignoring an unknown configuration key");
+        let mut unknown_keys = Vec::new();
+        let mut removed_keys = Vec::new();
+        // A quoted top-level key literally named "common.protocol" produces the
+        // same serde_ignored path as [common].protocol. Trust the parsed table
+        // structure for whether the retired key is present, and consume only
+        // one matching path for it.
+        let mut retired_pending = raw
+            .get("common")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.contains_key("protocol"));
+        for key in unknown {
+            if retired_pending && is_removed_protocol_key(&key) {
+                removed_keys.push("common.protocol".to_string());
+                retired_pending = false;
+            } else {
+                unknown_keys.push(key);
+            }
         }
-        config.unknown_keys = unknown;
+        if retired_pending {
+            removed_keys.push("common.protocol".to_string());
+        }
+        config.unknown_keys = unknown_keys;
+        config.removed_keys = removed_keys;
         config.normalize(&raw);
         Ok(config)
     }
@@ -1294,6 +1315,33 @@ services = [
         assert!(text.contains("[[server.services]]"));
         assert!(reloaded.server_password_matches("secret12"));
         assert!(!reloaded.server_password_matches("wrong"));
+    }
+
+    #[test]
+    fn removed_protocol_key_is_reported_and_ignored() {
+        let text = format!("{SERVER_TOML}\n[common]\nprotocol = \"f2p-forward/0.2.0\"\n");
+        let config = Config::from_toml(&text).unwrap();
+        assert!(config.unknown_keys.is_empty());
+        assert_eq!(config.removed_keys, ["common.protocol"]);
+        assert!(config.to_toml().is_ok());
+        assert!(
+            !Config::from_toml(&text)
+                .unwrap()
+                .to_toml()
+                .unwrap()
+                .contains("f2p-forward/0.2.0")
+        );
+
+        let top_level =
+            Config::from_toml(&format!("protocol = \"custom\"\n{SERVER_TOML}")).unwrap();
+        assert_eq!(top_level.unknown_keys, ["protocol"]);
+        assert!(top_level.removed_keys.is_empty());
+
+        let quoted =
+            Config::from_toml(&format!("\"common.protocol\" = \"x\"\n{SERVER_TOML}")).unwrap();
+        assert!(quoted.removed_keys.is_empty());
+        assert_eq!(quoted.unknown_keys, ["common.protocol"]);
+        assert!(quoted.to_toml().is_err());
     }
 
     #[test]

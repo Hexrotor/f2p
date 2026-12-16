@@ -24,6 +24,9 @@ pub struct Config {
     /// understand. Saving refuses to drop them silently.
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+    /// Retired keys found on load. They are warned about and dropped on save.
+    #[serde(skip)]
+    pub removed_keys: Vec<String>,
     /// Base for relative password files. In-memory configs use the working directory.
     #[serde(skip)]
     pub config_dir: PathBuf,
@@ -152,8 +155,6 @@ pub struct LocalServiceConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommonConfig {
     #[serde(default)]
-    pub protocol: String,
-    #[serde(default)]
     pub listen: Vec<String>,
     #[serde(default)]
     pub log_level: String,
@@ -181,7 +182,6 @@ impl CommonConfig {
     /// does not apply these; only the presence-sensitive normalization does.
     pub fn for_generation() -> Self {
         Self {
-            protocol: "f2p-forward/0.2.0".to_string(),
             listen: crate::load::DEFAULT_LISTEN
                 .iter()
                 .map(|value| (*value).to_string())

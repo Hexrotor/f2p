@@ -318,6 +318,37 @@ fn invalid_service_name_reports_the_configuration_path() {
 }
 
 #[test]
+fn removed_protocol_key_warns_and_is_ignored() {
+    let path = temp_path("legacy-protocol");
+    let config = server_config(
+        String::new(),
+        vec!["/ip4/127.0.0.1/tcp/0".into()],
+        "info",
+        vec![],
+    );
+    config.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text.replacen("[common]", "[common]\nprotocol = \"f2p-forward/0.2.0\"", 1);
+    fs::write(&path, text).unwrap();
+    let output = run_cli(&path, &["--change-pwd"], "n\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let saved = fs::read_to_string(&path).unwrap_or_default();
+    let _ = fs::remove_file(&path);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("[WARN]"), "{stdout}");
+    assert!(
+        stdout.contains("common.protocol is no longer supported and is ignored"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("ignoring an unknown configuration key"),
+        "{stdout}"
+    );
+    assert!(!saved.contains("f2p-forward/0.2.0"), "{saved}");
+}
+
+#[test]
 fn malformed_toml_reports_the_configuration_path() {
     let path = temp_path("malformed-toml");
     fs::write(&path, "is_server = true\n[oops").unwrap();
