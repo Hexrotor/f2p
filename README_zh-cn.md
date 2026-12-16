@@ -13,7 +13,7 @@ F2P 是一个基于 [libp2p](https://libp2p.io/) 的远程端口转发工具，�
 
 从 [Releases](https://github.com/Hexrotor/f2p/releases/latest) 下载或[从源码构建](CONTRIBUTING.md#building-from-source)。两端运行同一个 `f2p` 程序，首次运行时选择角色。
 
-> F2P v0.3 无法与 v0.2.x 或更早版本互通；请将两端一起升级到 v0.3.x。旧配置文件仍可读取和复用；启动时不支持的监听地址会被跳过并给出告警。
+> F2P v0.3.3 无法与其他版本的 f2p 互通；请将两端一起升级到 v0.3.3。旧配置文件仍可读取和复用；启动时不支持的条目会被跳过或忽略并给出告警。
 
 ## 工作模式
 
@@ -97,7 +97,6 @@ protocol = ["tcp", "udp"]        # 单服务支持多种协议
 enabled = true
 
 [common]
-protocol = "f2p-forward/0.2.0"  # libp2p 协议标识，两端必须保持一致
 listen = [                     # 节点间的 libp2p 监听地址；端口 0 表示由系统随机分配，不是服务端口，建议保持 0 随机
   "/ip4/0.0.0.0/tcp/0",
   "/ip6/::/tcp/0",
@@ -139,7 +138,6 @@ protocol = ["tcp", "udp"]
 enabled = true
 
 [common]
-protocol = "f2p-forward/0.2.0"
 listen = [
   "/ip4/0.0.0.0/tcp/0",
   "/ip6/::/tcp/0",

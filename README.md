@@ -19,9 +19,9 @@ port forwarding works even without a public IPv4 address.
 [Download F2P](https://github.com/Hexrotor/f2p/releases/latest) or [build from source](CONTRIBUTING.md#building-from-source).
 Both hosts run the same `f2p` program and choose the role during setup.
 
-> F2P v0.3 does not interoperate with v0.2.x or earlier; update both hosts to
-> v0.3.x together. Existing configuration files remain readable and can be
-> reused; unsupported listen entries are skipped with a warning at startup.
+> F2P v0.3.3 does not interoperate with other f2p versions; update both hosts
+> to v0.3.3 together. Existing configuration files remain readable and can be
+> reused; unsupported entries are skipped or ignored with a warning at startup.
 
 ## Working
 
@@ -144,7 +144,6 @@ protocol = ["tcp", "udp"]        # Multiple protocols on one service
 enabled = true
 
 [common]
-protocol = "f2p-forward/0.2.0"  # libp2p protocol identifier; must match on both ends
 listen = [                     # libp2p listen addresses between peers; port 0 is chosen by the OS
   "/ip4/0.0.0.0/tcp/0",
   "/ip6/::/tcp/0",
@@ -187,7 +186,6 @@ protocol = ["tcp", "udp"]
 enabled = true
 
 [common]
-protocol = "f2p-forward/0.2.0"
 listen = [
   "/ip4/0.0.0.0/tcp/0",
   "/ip6/::/tcp/0",

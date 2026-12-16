@@ -79,7 +79,8 @@ example where only `bedrock` requires a service password and uses both protocols
 **Connection password.** Run `f2p --change-pwd` with the server configuration.
 The server stores a bcrypt hash in `server.password_hash` (empty means no password).
 New connection passwords must be 8 to 72 printable ASCII characters; existing
-ASCII-password hashes remain valid.
+ASCII-password hashes remain valid, and a client's stored connection password
+may be shorter when matching an existing hash.
 The setup wizard can also generate a random 16-character connection password,
 which it shows on the summary screen and once after saving; only the hash is
 written to the file. Wizard labels mark required fields with `*` and optional
@@ -103,6 +104,8 @@ accepts the same three options. For example, `bedrock` can use
 on the other. The values must match. Omitting all three leaves the service without
 an extra password; it does not inherit the connection password. Service passwords
 are compared directly and do not use the connection-password character or length rules.
+The setup wizards accept up to 128 printable ASCII characters for a service password;
+a configuration file can store longer or non-ASCII values.
 
 F2P reads the process environment (not `.env`) and password files at startup for
 the active mode and enabled services. A password file must be one UTF-8 line,
@@ -117,11 +120,13 @@ is cleared so you can try again. Network interruptions still trigger reconnectio
 ## Shared settings
 
 These keys belong in `[common]`. The client follows the server's compression
-choice for each service.
+choice for each service. The wire protocol version is built into the program;
+both ends must support the same wire protocol version (use matching f2p
+releases). A `common.protocol` entry in an older configuration file is ignored
+and logged at WARN level.
 
 | Key | Default and use |
 | --- | --- |
-| `protocol` | `f2p-forward/0.2.0`. Both ends must agree. This is not the application version or the service's TCP/UDP list. |
 | `listen` | Generated files listen on IPv4 and IPv6 over TCP and QUIC v1. Port `0` lets the OS choose. These are peer addresses, not service ports. |
 | `log_level` | `info`. Use `debug` temporarily when troubleshooting. |
 | `zstd_level` | `15` (1 to 20). Higher levels use more CPU. |
