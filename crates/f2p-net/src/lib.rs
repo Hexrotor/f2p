@@ -92,6 +92,23 @@ pub async fn build(config: &Config) -> Result<Node> {
 }
 
 pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> {
+    Ok(build_inner(config, options, true).await?.0)
+}
+
+/// Build a host without opening its configured listeners yet, returning the
+/// addresses to pass to [`Node::listen_on`] once stream handlers are installed.
+pub async fn build_with_deferred_listen(
+    config: &Config,
+    options: &HostOptions,
+) -> Result<(Node, Vec<Multiaddr>)> {
+    build_inner(config, options, false).await
+}
+
+async fn build_inner(
+    config: &Config,
+    options: &HostOptions,
+    listen: bool,
+) -> Result<(Node, Vec<Multiaddr>)> {
     let keypair = config.identity_keypair()?;
     let (listen_addrs, skipped) = usable_listen_addrs(&config.common.listen);
     for skipped in &skipped {
@@ -139,8 +156,10 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
         builder = builder.enable_autorelay(auto_relay_config());
     }
 
-    for address in listen_addrs {
-        builder = builder.listen(address);
+    for address in listen_addrs.iter() {
+        if listen {
+            builder = builder.listen(address.clone());
+        }
     }
 
     let node = builder.build().await?;
@@ -148,7 +167,7 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
         node.add_address(peer).await?;
     }
     node.bootstrap().await?;
-    Ok(node)
+    Ok((node, listen_addrs))
 }
 
 /// A configured listen entry that could not be used.

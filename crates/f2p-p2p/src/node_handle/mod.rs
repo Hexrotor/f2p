@@ -194,8 +194,17 @@ impl Node {
         let circuit: Multiaddr = format!("{relay}/p2p-circuit")
             .parse()
             .map_err(|e: libp2p::multiaddr::Error| Error::InvalidMultiaddr(e.to_string()))?;
+        self.listen_on(&circuit).await
+    }
+
+    /// Open a transport listener on `addr`.
+    ///
+    /// The listener runs asynchronously; normal address failures are reported
+    /// through the swarm's `ListenerClosed` event. An invalid address or a
+    /// relay-circuit setup error is returned here.
+    pub async fn listen_on(&self, addr: &Multiaddr) -> Result<()> {
         self.send(|reply| Command::Listen {
-            addr: circuit,
+            addr: addr.clone(),
             reply,
         })
         .await?
