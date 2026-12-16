@@ -4,7 +4,7 @@
 pub const PROTOCOL_BASE: &str = "f2p-forward/0.2.0";
 
 /// The agent string reported through identify.
-pub const USER_AGENT: &str = "f2p/0.3.2";
+pub const USER_AGENT: &str = "f2p/0.3.3";
 
 /// Upper bound for one length-prefixed message.
 pub const MAX_MESSAGE_SIZE: usize = 4 << 20;

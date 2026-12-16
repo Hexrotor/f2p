@@ -35,6 +35,7 @@ rand = "0.10"
 prost = "0.14"
 igd-next = "0.17"
 default-net = "0.22"
+if-addrs = "0.15"
 
 [dev-dependencies]
 socket2 = "0.6"

@@ -11,7 +11,7 @@ use f2p_proto::{
 use f2p_punch::{
     DirectEndpoint, MAX_PUNCH_DATAGRAMS, NatInfo, PUNCH_TIMEOUT, QuicConnection, STREAM_CONTROL,
     STREAM_DATA, STREAM_DATA_ZSTD, open_stream, punch_both_easy_with_budget, punch_cone_to_cone,
-    punch_cone_to_sym, punch_sym_to_cone,
+    punch_cone_to_sym, punch_sym_to_cone, rendezvous_port,
 };
 use std::{
     collections::HashMap,
@@ -122,6 +122,15 @@ impl Client {
         if options.password.is_some() && !config.client.password.is_empty() {
             return Err(f2p_config::Error::Invalid(
                 "set the server password either in ClientOptions or in [client], not both".into(),
+            )
+            .into());
+        }
+        if options.password.as_deref().is_some_and(|password| {
+            password.chars().count() > f2p_config::MAX_PASSWORD_CHARS
+                || !password.chars().all(f2p_config::password_char_allowed)
+        }) {
+            return Err(f2p_config::Error::Invalid(
+                "client password must be at most 72 printable ASCII characters".into(),
             )
             .into());
         }
@@ -358,6 +367,14 @@ impl Client {
                         }
                         None => return Err(Error::PasswordRequired),
                     };
+                    if entered.chars().count() > f2p_config::MAX_PASSWORD_CHARS
+                        || !entered.chars().all(f2p_config::password_char_allowed)
+                    {
+                        return Err(Error::PasswordRead(format!(
+                            "password must be at most {} printable ASCII characters",
+                            f2p_config::MAX_PASSWORD_CHARS
+                        )));
+                    }
                     *self
                         .prompted_password
                         .lock()
@@ -408,14 +425,25 @@ impl Client {
         let mut array = None;
         let mut my_window = PortWindow::NONE;
         if my_nat.nat_type.is_easy_symmetric() {
-            match holepunch::create_array(&stun_servers).await {
-                Ok((created, window)) => {
+            let incremental = my_nat.nat_type == NatType::SymmetricEasyInc;
+            match holepunch::create_array(&stun_servers, incremental).await {
+                Ok((created, window, public_ip)) => {
                     array = Some(created);
                     my_window = window;
+                    my_nat.public_ip = public_ip;
+                    if let Some(port) = rendezvous_port(window, incremental) {
+                        my_nat.public_port = port;
+                    }
                     tracing::info!(window = ?window, "Created punch socket array");
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "could not create the punch socket array");
+                    tracing::warn!(
+                        %error,
+                        "could not create the punch socket array; treating NAT as hard-symmetric"
+                    );
+                    my_nat.nat_type = NatType::SymmetricHard;
+                    my_nat.public_port = 0;
+                    my_window = PortWindow::NONE;
                 }
             }
         }
@@ -474,6 +502,16 @@ impl Client {
             "Starting hole punch"
         );
 
+        tracing::debug!(
+            client_nat = ?my_nat.nat_type,
+            server_nat = ?server_nat.nat_type,
+            client_window = ?my_window,
+            server_window = ?reply.window,
+            server_addr = %server_addr,
+            method = ?reply.method,
+            "punch state"
+        );
+
         let punched = match reply.method {
             f2p_proto::signal::PunchMethod::ConeToCone => {
                 let socket = punch_socket
@@ -483,10 +521,9 @@ impl Client {
             }
             f2p_proto::signal::PunchMethod::SymToCone => {
                 if my_nat.nat_type.is_symmetric() {
-                    let listen_index = array
-                        .as_ref()
-                        .and_then(|_| (!my_window.is_none()).then_some(0));
-                    punch_sym_to_cone(array, server_addr, transaction, PUNCH_TIMEOUT, listen_index)
+                    let rendezvous =
+                        rendezvous_port(my_window, my_nat.nat_type == NatType::SymmetricEasyInc);
+                    punch_sym_to_cone(array, server_addr, transaction, PUNCH_TIMEOUT, rendezvous)
                         .await?
                 } else {
                     let socket = punch_socket.take().ok_or_else(|| {
@@ -507,7 +544,8 @@ impl Client {
                 let array = array.ok_or_else(|| {
                     Error::Protocol("easy-symmetric punch without a socket array".into())
                 })?;
-                let listen_index = (!my_window.is_none()).then_some(0);
+                let rendezvous =
+                    rendezvous_port(my_window, my_nat.nat_type == NatType::SymmetricEasyInc);
                 punch_both_easy_with_budget(
                     array,
                     server_nat.public_ip,
@@ -516,7 +554,7 @@ impl Client {
                     reply.window,
                     transaction,
                     PUNCH_TIMEOUT,
-                    listen_index,
+                    rendezvous,
                     MAX_PUNCH_DATAGRAMS,
                 )
                 .await?

@@ -39,13 +39,29 @@ fn map_protocol(protocol: &str) -> Result<PortMappingProtocol, MappingError> {
     }
 }
 
-/// Subnet containment for the two address families `default-net` exposes.
-fn v4_contains(net: &default_net::ip::Ipv4Net, ip: Ipv4Addr) -> bool {
-    u32::from(net.addr) & u32::from(net.netmask) == u32::from(ip) & u32::from(net.netmask)
+/// Subnet containment for interface addresses. A zero netmask without a prefix
+/// length carries no subnet information and must never match every address.
+fn v4_contains(net: &if_addrs::Ifv4Addr, ip: Ipv4Addr) -> bool {
+    let mask = if net.netmask != Ipv4Addr::UNSPECIFIED {
+        net.netmask
+    } else if net.prefixlen > 0 {
+        Ipv4Addr::from(u32::MAX << (32 - u32::from(net.prefixlen.min(32))))
+    } else {
+        return false;
+    };
+    u32::from(net.ip) & u32::from(mask) == u32::from(ip) & u32::from(mask)
 }
 
-fn v6_contains(net: &default_net::ip::Ipv6Net, ip: Ipv6Addr) -> bool {
-    u128::from(net.addr) & u128::from(net.netmask) == u128::from(ip) & u128::from(net.netmask)
+fn v6_contains(net: &if_addrs::Ifv6Addr, ip: Ipv6Addr) -> bool {
+    let mask = if net.netmask != Ipv6Addr::UNSPECIFIED {
+        net.netmask
+    } else if net.prefixlen > 0 {
+        let bits = u32::from(net.prefixlen.min(128));
+        Ipv6Addr::from(u128::MAX << (128 - bits))
+    } else {
+        return false;
+    };
+    u128::from(net.ip) & u128::from(mask) == u128::from(ip) & u128::from(mask)
 }
 
 /// The UPnP device.
@@ -109,28 +125,24 @@ impl Upnp {
     /// `None` becomes a successful port-0 mapping in `add_port_mapping`.
     fn internal_address(&self) -> Option<IpAddr> {
         let gateway = self.device_addr;
-        for iface in default_net::get_interfaces() {
-            match gateway {
-                IpAddr::V4(gw) => {
-                    for net in &iface.ipv4 {
-                        if net.addr.is_unspecified() {
-                            continue;
-                        }
-                        if v4_contains(net, gw) {
-                            return Some(IpAddr::V4(net.addr));
-                        }
-                    }
+        let interfaces = if_addrs::get_if_addrs().ok()?;
+        for iface in interfaces {
+            match (gateway, iface.addr) {
+                (IpAddr::V4(gw), if_addrs::IfAddr::V4(net))
+                    if !net.ip.is_unspecified()
+                        && !net.ip.is_loopback()
+                        && v4_contains(&net, gw) =>
+                {
+                    return Some(IpAddr::V4(net.ip));
                 }
-                IpAddr::V6(gw) => {
-                    for net in &iface.ipv6 {
-                        if net.addr.is_unspecified() {
-                            continue;
-                        }
-                        if v6_contains(net, gw) {
-                            return Some(IpAddr::V6(net.addr));
-                        }
-                    }
+                (IpAddr::V6(gw), if_addrs::IfAddr::V6(net))
+                    if !net.ip.is_unspecified()
+                        && !net.ip.is_loopback()
+                        && v6_contains(&net, gw) =>
+                {
+                    return Some(IpAddr::V6(net.ip));
                 }
+                _ => {}
             }
         }
         None
@@ -231,9 +243,30 @@ mod tests {
     }
 
     #[test]
-    fn subnet_contains_matches_net_ipnet() {
-        let net = default_net::ip::Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24);
+    fn subnet_contains_matches_netmask() {
+        let net = if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            prefixlen: 24,
+            broadcast: None,
+        };
         assert!(v4_contains(&net, Ipv4Addr::new(192, 168, 1, 1)));
         assert!(!v4_contains(&net, Ipv4Addr::new(192, 168, 2, 1)));
+
+        let no_mask = if_addrs::Ifv4Addr {
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            netmask: Ipv4Addr::UNSPECIFIED,
+            prefixlen: 0,
+            broadcast: None,
+        };
+        assert!(!v4_contains(&no_mask, Ipv4Addr::new(192, 168, 1, 1)));
+
+        let prefix_only = if_addrs::Ifv4Addr {
+            netmask: Ipv4Addr::UNSPECIFIED,
+            prefixlen: 24,
+            ..net
+        };
+        assert!(v4_contains(&prefix_only, Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!v4_contains(&prefix_only, Ipv4Addr::new(192, 168, 2, 1)));
     }
 }

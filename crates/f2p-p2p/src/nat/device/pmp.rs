@@ -39,7 +39,10 @@ impl Pmp {
     /// Discover a NAT-PMP gateway: the gateway comes from the routing table,
     /// and the client is validated by one external-address call.
     pub async fn discover() -> Option<Self> {
-        let gateway = gateway_v4()?;
+        let gateway = tokio::task::spawn_blocking(gateway_v4)
+            .await
+            .ok()
+            .flatten()?;
         // The discovery deadline is passed through; the caller's budget is
         // `DISCOVERY_TIMEOUT`.
         let client = Client::new(
@@ -143,6 +146,9 @@ impl Pmp {
 ///
 /// `default-net` walks the same route table (Windows `GetBestRoute2`, Linux
 /// netlink), so this is a call into it rather than reimplemented plumbing.
+/// It also reads the full interface table (including gateway ARP probes on
+/// Windows), so async callers must run it on a blocking task instead of a
+/// runtime worker.
 pub fn gateway_v4() -> Option<Ipv4Addr> {
     let gateway = default_net::get_default_gateway().ok()?;
     match gateway.ip_addr {
@@ -162,14 +168,20 @@ pub fn internal_address(gateway: IpAddr) -> Option<IpAddr> {
     let IpAddr::V4(gw) = gateway else {
         return None;
     };
-    for iface in default_net::get_interfaces() {
-        for net in &iface.ipv4 {
-            if net.addr.is_unspecified() {
+    for iface in if_addrs::get_if_addrs().ok()? {
+        if let if_addrs::IfAddr::V4(net) = iface.addr {
+            if net.ip.is_unspecified() || net.ip.is_loopback() {
                 continue;
             }
-            let mask = u32::from(net.netmask);
-            if u32::from(net.addr) & mask == u32::from(gw) & mask {
-                return Some(IpAddr::V4(net.addr));
+            let mask = if net.netmask != Ipv4Addr::UNSPECIFIED {
+                u32::from(net.netmask)
+            } else if net.prefixlen > 0 {
+                u32::MAX << (32 - u32::from(net.prefixlen.min(32)))
+            } else {
+                continue;
+            };
+            if u32::from(net.ip) & mask == u32::from(gw) & mask {
+                return Some(IpAddr::V4(net.ip));
             }
         }
     }

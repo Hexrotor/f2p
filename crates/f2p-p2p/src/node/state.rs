@@ -10,6 +10,14 @@ use crate::{autorelay::AutoRelay, dht, error::Error, node::seeding::Seeding};
 
 use super::{DialMap, QueryMap};
 
+/// A relay limit waiting for its circuit connection, with the receipt time so
+/// abandoned entries can expire instead of being matched to a later circuit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingRelayLimit {
+    pub(crate) limit: Option<RelayLimit>,
+    pub(crate) at: tokio::time::Instant,
+}
+
 /// One relay-imposed circuit limit: the duration and data budget a relay may
 /// impose on a circuit.
 #[derive(Debug, Clone, Copy)]
@@ -127,11 +135,11 @@ pub(crate) struct State {
     /// carry `dst_peer_id`). The two are paired on the next
     /// `ConnectionEstablished` for that peer, then removed.
     ///
-    /// Keyed by peer with a count, because a peer can have several circuits in
-    /// flight and the events need not interleave with establishments in lock
-    /// step. A connection with no matching entry is `Limited == false`, which
-    /// is also what a relay that sent no limit reports.
-    pub(crate) pending_relay_limits: HashMap<PeerId, Vec<Option<RelayLimit>>>,
+    /// Keyed by peer and direction so an inbound and an outbound circuit for
+    /// the same peer cannot exchange limits. Entries carry their receipt time
+    /// and expire if a circuit upgrade never completes.
+    pub(crate) pending_relay_limits:
+        HashMap<(PeerId, crate::conn_info::ConnDirection), Vec<PendingRelayLimit>>,
     /// Per live connection: everything [`crate::ConnInfo`] reports, keyed by
     /// the swarm's connection id.
     ///

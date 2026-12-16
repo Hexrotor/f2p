@@ -105,6 +105,16 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
         }
     }
 
+    #[cfg(debug_assertions)]
+    let test_disable_dcutr =
+        std::env::var("F2P_TEST_DISABLE_DCUTR").is_ok_and(|value| value == "1");
+    #[cfg(not(debug_assertions))]
+    let test_disable_dcutr = false;
+    #[cfg(debug_assertions)]
+    if test_disable_dcutr {
+        tracing::warn!("F2P_TEST_DISABLE_DCUTR: libp2p DCUtR disabled");
+    }
+
     let mut builder = Node::builder()
         .identity(keypair)
         .agent_version(f2p_proto::USER_AGENT)
@@ -113,7 +123,7 @@ pub async fn build_with(config: &Config, options: &HostOptions) -> Result<Node> 
         .enable_autonat_v2()
         .enable_nat_service()
         .nat_port_map()
-        .hole_punching(true)
+        .hole_punching(!test_disable_dcutr)
         .dht_config(options.dht.clone());
 
     tracing::info!(

@@ -23,7 +23,7 @@ use f2p_punch::{
     DirectEndpoint, MAX_PUNCH_DATAGRAMS, NatInfo, PUNCH_TIMEOUT, QuicConnection,
     RELAYED_PUNCH_DATAGRAMS, STREAM_CONTROL, STREAM_DATA, STREAM_DATA_ZSTD, SocketArray, TOKEN_LEN,
     accept_stream, punch_both_easy_with_budget, punch_cone_to_cone, punch_cone_to_sym_with_budget,
-    punch_sym_to_cone_with_budget, session_token,
+    punch_sym_to_cone_with_budget, rendezvous_port, session_token,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -1096,7 +1096,7 @@ async fn handle_signaling(
         tid = client.tid,
         "Received client NAT info"
     );
-    if client.endpoint.public_port == 0 {
+    if !valid_signaled_endpoint(client.endpoint, client.window) {
         tracing::debug!(client = %client_label, "Signaled punch port is zero");
         send_error_reply(&mut stream, context.nat(), PunchMethod::None).await?;
         return Err(Error::Protocol("signaled punch port is zero".into()));
@@ -1126,7 +1126,7 @@ async fn handle_signaling(
         return Err(Error::Protocol("NAT detection is not ready".into()));
     };
 
-    let method = determine_punch_method(client.endpoint.nat_type, server_nat.nat_type);
+    let mut method = determine_punch_method(client.endpoint.nat_type, server_nat.nat_type);
     tracing::debug!(
         client = %client_label,
         ?method,
@@ -1225,10 +1225,15 @@ async fn handle_signaling(
             }
         }
         NatType::SymmetricEasyInc | NatType::SymmetricEasyDec => {
-            match holepunch::create_array(&context.stun_servers).await {
-                Ok((created, advertised)) => {
+            let incremental = server_nat.nat_type == NatType::SymmetricEasyInc;
+            match holepunch::create_array(&context.stun_servers, incremental).await {
+                Ok((created, advertised, public_ip)) => {
                     array = Some(created);
                     window = advertised;
+                    my_nat.public_ip = public_ip;
+                    if let Some(port) = rendezvous_port(window, incremental) {
+                        my_nat.public_port = port;
+                    }
                     tracing::info!(
                         client = %client_label,
                         window = ?window,
@@ -1236,8 +1241,26 @@ async fn handle_signaling(
                     );
                 }
                 Err(error) => {
-                    send_error_reply(&mut stream, Some(my_nat), method).await?;
-                    return Err(error);
+                    tracing::warn!(
+                        client = %client_label,
+                        %error,
+                        "could not create the punch socket array; treating NAT as hard-symmetric"
+                    );
+                    my_nat.nat_type = NatType::SymmetricHard;
+                    my_nat.public_port = 0;
+                    window = f2p_proto::signal::PortWindow::NONE;
+                    method = determine_punch_method(client.endpoint.nat_type, my_nat.nat_type);
+                    tracing::info!(
+                        client = %client_label,
+                        ?method,
+                        "Hole-punch method changed after array failure"
+                    );
+                    if method == PunchMethod::None {
+                        send_error_reply(&mut stream, Some(my_nat), method).await?;
+                        return Err(Error::Protocol(
+                            "no viable punch method after array failure".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -1280,6 +1303,7 @@ async fn handle_signaling(
         peer,
         client,
         my_nat,
+        window,
         method,
         token,
         punch_socket,
@@ -1297,6 +1321,12 @@ async fn handle_signaling(
         );
     }
     Ok(())
+}
+
+/// Hard-symmetric punching probes random ports and never dials the signaled
+/// endpoint port, so zero is valid only for that NAT type without a window.
+fn valid_signaled_endpoint(endpoint: NatEndpoint, window: f2p_proto::signal::PortWindow) -> bool {
+    endpoint.public_port != 0 || (endpoint.nat_type == NatType::SymmetricHard && window.is_none())
 }
 
 fn is_punchable_target(ip: Ipv4Addr, observed: Option<IpAddr>, allow_private: bool) -> bool {
@@ -1378,6 +1408,7 @@ async fn run_server_punch(
     peer: f2p_net::PeerId,
     client: f2p_proto::signal::NatInfoMessage,
     server_nat: NatInfo,
+    window: f2p_proto::signal::PortWindow,
     method: PunchMethod,
     token: [u8; TOKEN_LEN],
     punch_socket: Option<tokio::net::UdpSocket>,
@@ -1402,6 +1433,15 @@ async fn run_server_punch(
         remote = %client_addr,
         "Starting hole punch"
     );
+    tracing::debug!(
+        client = %client_label,
+        client_nat = ?client.endpoint.nat_type,
+        server_nat = ?server_nat.nat_type,
+        client_window = ?client.window,
+        local_window = ?window,
+        client_addr = %client_addr,
+        "punch state"
+    );
 
     let punched = tokio::select! {
         biased;
@@ -1415,13 +1455,14 @@ async fn run_server_punch(
                 }
                 PunchMethod::SymToCone => {
                     if server_nat.nat_type.is_symmetric() {
-                        let listen_index = server_nat.nat_type.is_easy_symmetric().then_some(0);
+                        let rendezvous =
+                            rendezvous_port(window, server_nat.nat_type == NatType::SymmetricEasyInc);
                         punch_sym_to_cone_with_budget(
                             array,
                             client_addr,
                             client.tid,
                             PUNCH_TIMEOUT,
-                            listen_index,
+                            rendezvous,
                             budget,
                         )
                         .await?
@@ -1445,7 +1486,8 @@ async fn run_server_punch(
                     let array = array.ok_or_else(|| {
                         Error::Protocol("easy-symmetric punch without a socket array".into())
                     })?;
-                    let listen_index = Some(0);
+                    let rendezvous =
+                        rendezvous_port(window, server_nat.nat_type == NatType::SymmetricEasyInc);
                     punch_both_easy_with_budget(
                         array,
                         client.endpoint.public_ip,
@@ -1454,7 +1496,7 @@ async fn run_server_punch(
                         client.window,
                         client.tid,
                         PUNCH_TIMEOUT,
-                        listen_index,
+                        rendezvous,
                         budget,
                     )
                     .await?
@@ -1665,6 +1707,43 @@ fn spawn_acceptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_signaled_port_is_only_valid_for_hard_symmetric_without_window() {
+        let hard = NatEndpoint {
+            nat_type: NatType::SymmetricHard,
+            public_ip: Ipv4Addr::LOCALHOST,
+            public_port: 0,
+        };
+        assert!(valid_signaled_endpoint(
+            hard,
+            f2p_proto::signal::PortWindow::NONE
+        ));
+        assert!(!valid_signaled_endpoint(
+            hard,
+            f2p_proto::signal::PortWindow {
+                base: 40_000,
+                count: 25
+            }
+        ));
+        for nat_type in [
+            NatType::Cone,
+            NatType::SymmetricEasyInc,
+            NatType::SymmetricEasyDec,
+        ] {
+            assert!(!valid_signaled_endpoint(
+                NatEndpoint { nat_type, ..hard },
+                f2p_proto::signal::PortWindow::NONE
+            ));
+        }
+        assert!(valid_signaled_endpoint(
+            NatEndpoint {
+                public_port: 40_000,
+                ..hard
+            },
+            f2p_proto::signal::PortWindow::NONE
+        ));
+    }
 
     #[test]
     fn nat_refresh_is_demand_driven_and_coalesced() {

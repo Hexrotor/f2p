@@ -74,9 +74,9 @@ sessions (individual services can also set their own service password).
 
 ## Usage
 
-At startup, F2P checks the configuration file: it uses `config.toml` in the current directory by default, or the path passed as the argument (for example, `f2p server.toml`). If the file does not exist, the interactive setup wizard starts, writes a configuration with all example services disabled, and exits. **Modify the program-generated configuration file directly; do not copy the examples from this page.**
+At startup, F2P checks the configuration file: it uses `config.toml` in the current directory by default, or the path passed as the argument (for example, `f2p server.toml`). If the file does not exist, the interactive setup wizard starts, writes a configuration, and exits. **Modify the program-generated configuration file directly; do not copy the examples from this page.**
 
-For first-time setup, run `f2p` on the server host first. Answer `y` to `Are you setting up a server? (y/n)`; the server wizard prints the full `Server Peer ID` when it finishes. Then run `f2p` on each client host, answer `n`, and enter the full Peer ID printed on the server host when prompted. After enabling the matching services on both ends, run `f2p` again to start.
+For first-time setup, run `f2p` on the server host first. Follow the wizard (choose Server, set authentication, and optionally create the first service); the server wizard prints the full `Server Peer ID` when it finishes. Then run `f2p` on each client host, choose Client, and enter the full Peer ID printed on the server host when prompted. After enabling the matching services on both ends, run `f2p` again to start.
 
 ### Command line
 

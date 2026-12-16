@@ -3,6 +3,7 @@
 use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::Password;
 
@@ -53,6 +54,12 @@ impl fmt::Debug for IdentityConfig {
             .field("private_key", &private_key)
             .field("peer_id", &self.peer_id)
             .finish()
+    }
+}
+
+impl Drop for IdentityConfig {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
     }
 }
 

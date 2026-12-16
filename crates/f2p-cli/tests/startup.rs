@@ -159,7 +159,7 @@ fn missing_service_password_preserves_first_run_file() {
 #[test]
 fn generation_prints_server_peer_id_and_password_status() {
     let path = temp_path("generate-server");
-    let output = run_cli(&path, &["-g"], "y\nn\n");
+    let output = run_cli(&path, &["-g"], "y\nn\n\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -172,6 +172,9 @@ fn generation_prints_server_peer_id_and_password_status() {
     assert!(stdout.contains("Give this Peer ID to clients to connect"));
     assert!(stdout.contains("Configuration generated: "));
     assert!(stdout.contains("Setup complete! Run the program again to start."));
+    assert!(stdout.contains("Create your first service"));
+    assert!(stdout.contains("No service is enabled yet"));
+    assert!(!stdout.contains("is enabled on this side"));
 
     let config = Config::load(&path).unwrap();
     fs::remove_file(path).unwrap();
@@ -179,12 +182,42 @@ fn generation_prints_server_peer_id_and_password_status() {
     assert!(stdout.contains(&format!("Server Peer ID: {}", config.identity.peer_id)));
     assert!(config.server.password_hash.is_empty());
     assert!(config.identity.private_key.len() > 20);
+    assert_eq!(config.server.services.len(), 2);
+    assert!(
+        config
+            .server
+            .services
+            .iter()
+            .all(|service| !service.enabled)
+    );
+}
+
+#[test]
+fn generation_creates_first_server_service() {
+    let path = temp_path("generate-server-service");
+    let output = run_cli(&path, &["-g"], "y\nn\nssh\n127.0.0.1:2222\nboth\n\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("Service 'ssh' is enabled on this side"));
+    assert!(!stdout.contains("No service is enabled yet"));
+    let config = Config::load(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(config.server.services.len(), 1);
+    let service = &config.server.services[0];
+    assert_eq!(service.name, "ssh");
+    assert_eq!(service.target, "127.0.0.1:2222");
+    assert_eq!(service.protocol, ["tcp", "udp"]);
+    assert!(service.enabled);
 }
 
 #[test]
 fn generation_password_reads_piped_stdin() {
     let path = temp_path("generate-password");
-    let output = run_cli(&path, &["-g"], "y\ny\nsecret\nsecret\n");
+    let output = run_cli(&path, &["-g"], "y\ny\nsecret12\nsecret12\n\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -194,15 +227,47 @@ fn generation_password_reads_piped_stdin() {
     assert!(stdout.contains("Password set successfully"));
     let config = Config::load(&path).unwrap();
     fs::remove_file(path).unwrap();
-    assert!(config.server_password_matches("secret"));
+    assert!(config.server_password_matches("secret12"));
     assert!(!config.server_password_matches("wrong"));
+
+    let path = temp_path("generate-password-too-long");
+    let long = "x".repeat(73);
+    let output = run_cli(&path, &["-g"], &format!("y\ny\n{long}\n{long}\n\n"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("password must be at most 72 characters"),
+        "{stderr}"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn generation_password_reprompts_after_empty_or_mismatch() {
+    let path = temp_path("generate-password-retry");
+    let output = run_cli(
+        &path,
+        &["-g"],
+        "y\ny\n\nsecret12\nother1234\nsecret12\nsecret12\n\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("Password cannot be empty."));
+    assert!(stdout.contains("Passwords do not match."));
+    let config = Config::load(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(config.server_password_matches("secret12"));
 }
 
 #[test]
 fn generation_validates_client_server_id_and_prints_note() {
     let path = temp_path("generate-client");
     let server_id = GeneratedIdentity::generate().unwrap().peer_id;
-    let input = format!("n\nabc\nnot-a-peer-id\n{server_id}\n");
+    let input = format!("n\nabc\nnot-a-peer-id\n{server_id}\n\n\n");
     let output = run_cli(&path, &["-g"], &input);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -219,6 +284,124 @@ fn generation_validates_client_server_id_and_prints_note() {
     fs::remove_file(path).unwrap();
     assert!(!config.is_server);
     assert_eq!(config.client.server_id, server_id);
+    assert!(
+        config
+            .client
+            .services
+            .iter()
+            .all(|service| !service.enabled)
+    );
+}
+
+#[test]
+fn invalid_service_name_reports_the_configuration_path() {
+    let path = temp_path("invalid-service");
+    fs::write(
+        &path,
+        "is_server = true\n[[server.services]]\nname = '1bad'\ntarget = '127.0.0.1:22'\nprotocol = ['tcp']\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_f2p"))
+        .arg("-c")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    fs::remove_file(&path).unwrap();
+    assert!(!output.status.success());
+    assert!(stderr.contains("invalid configuration in"), "{stderr}");
+    assert!(
+        stderr.contains("service name must start with A-Z or a-z"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn malformed_toml_reports_the_configuration_path() {
+    let path = temp_path("malformed-toml");
+    fs::write(&path, "is_server = true\n[oops").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_f2p"))
+        .arg("-c")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    fs::remove_file(&path).unwrap();
+    assert!(!output.status.success());
+    assert!(stderr.contains("could not load"), "{stderr}");
+    assert!(stderr.contains("invalid TOML"), "{stderr}");
+}
+
+#[test]
+fn missing_config_in_non_interactive_mode_explains_how_to_create_it() {
+    let path = temp_path("missing-config");
+    let output = run_cli(&path, &[], "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("not found; run `f2p -g -c"), "{stderr}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn generation_creates_first_client_service_and_rejects_bad_input() {
+    let path = temp_path("generate-client-service");
+    let server_id = GeneratedIdentity::generate().unwrap().peer_id;
+    let input = format!("n\n{server_id}\n\nbad/name\nssh\nnope\n127.0.0.1:2222\nsctp\nudp\n\n");
+    let output = run_cli(&path, &["-g"], &input);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("service name may contain only A-Z, a-z, 0-9"));
+    assert!(stdout.contains("Enter an address as host:port"));
+    assert!(stdout.contains("Enter tcp, udp, or both."));
+    assert!(stdout.contains("Service 'ssh' is enabled on this side"));
+    let config = Config::load(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(config.client.services.len(), 1);
+    let service = &config.client.services[0];
+    assert_eq!(service.name, "ssh");
+    assert_eq!(service.local, "127.0.0.1:2222");
+    assert_eq!(service.protocol, ["udp"]);
+    assert!(service.enabled);
+}
+
+#[test]
+fn generation_stores_optional_connection_and_service_passwords() {
+    let path = temp_path("generate-server-optional-passwords");
+    let output = run_cli(
+        &path,
+        &["-g"],
+        "y\nn\nssh\n127.0.0.1:2222\ntcp\nservicepass\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let config = Config::load(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(config.server.services[0].password.as_str(), "servicepass");
+
+    let path = temp_path("generate-client-optional-passwords");
+    let server_id = GeneratedIdentity::generate().unwrap().peer_id;
+    let input = format!("n\n{server_id}\nclientpass\nssh\n127.0.0.1:2222\nudp\nservicepass\n");
+    let output = run_cli(&path, &["-g"], &input);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let config = Config::load(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(config.client.password.as_str(), "clientpass");
+    assert_eq!(config.client.services[0].password.as_str(), "servicepass");
 }
 
 #[test]
@@ -318,7 +501,7 @@ fn regenerate_and_password_change_reject_client_configs() {
 fn change_password_disables_and_reports_save_path() {
     let path = temp_path("change-password");
     let config = server_config(
-        hash_password("secret").unwrap(),
+        hash_password("secret12").unwrap(),
         vec!["/ip4/127.0.0.1/tcp/0".into()],
         "info",
         vec![],
@@ -468,7 +651,12 @@ fn server_startup_prints_ready_and_filters_dependency_logs() {
         ready,
         "server did not become ready\nstdout:\n{output}\nstderr:\n{stderr}"
     );
-    assert!(output.contains(&format!("Loaded configuration from: {}", path.display())));
+    let loaded = output
+        .lines()
+        .find(|line| line.contains("Loaded configuration"))
+        .expect("loaded configuration log line");
+    assert_log_timestamp(loaded, "INFO");
+    assert!(loaded.contains(&path.display().to_string()));
     let start = output
         .lines()
         .find(|line| line.contains("Starting F2P Server"))
@@ -478,13 +666,21 @@ fn server_startup_prints_ready_and_filters_dependency_logs() {
     assert!(output.contains("Resource manager enabled (auto-scaled limits)"));
     assert!(output.contains("Server created (id: <peer.ID "));
     assert!(output.contains("Server listening on (addresses: ["));
-    assert!(output.contains("Bootstrapping DHT..."));
-    assert!(output.contains("Waiting for DHT routing table..."));
+    for message in [
+        "Bootstrapping DHT",
+        "Waiting for DHT routing table",
+        "DHT routing table ready",
+        "Timeout waiting for DHT routing table",
+    ] {
+        if let Some(line) = output.lines().find(|line| line.contains(message)) {
+            assert_log_timestamp(line, "INFO");
+        }
+    }
     assert!(
         output.contains("DHT routing table ready")
             || output.contains("Timeout waiting for DHT routing table")
     );
-    let boot_index = output.find("Bootstrapping DHT...").unwrap();
+    let boot_index = output.find("Bootstrapping DHT").unwrap();
     let ready_index = output.find("F2P Server Ready!").unwrap();
     assert!(boot_index < ready_index);
     let dht_result = output

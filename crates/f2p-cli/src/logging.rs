@@ -82,14 +82,6 @@ pub fn write_status(text: &str) {
     let _ = io::Write::flush(&mut stdout);
 }
 
-/// Writes one status line.
-pub fn status_line(text: &str) {
-    let mut line = String::with_capacity(text.len() + 1);
-    line.push_str(text);
-    line.push('\n');
-    write_status(&line);
-}
-
 /// Installs the process-wide subscriber. The first call wins.
 pub fn init(level: &str) {
     let ansi = io::stdout().is_terminal();

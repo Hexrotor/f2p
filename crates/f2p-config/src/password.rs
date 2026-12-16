@@ -3,11 +3,21 @@
 use std::{fmt, fs::File, io::Read, path::Path};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 
+pub const MIN_PASSWORD_CHARS: usize = 8;
+pub const MAX_PASSWORD_CHARS: usize = 72;
 const BCRYPT_MAX_BYTES: usize = 72;
 const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
+
+/// Characters accepted in connection passwords: printable ASCII including
+/// spaces. Restricting the alphabet keeps the length in characters exact on
+/// the wire and within bcrypt's 72-byte limit.
+pub fn password_char_allowed(character: char) -> bool {
+    character == ' ' || character.is_ascii_graphic()
+}
 
 /// Only explicit inline values are serializable. Reading an environment
 /// variable or file must never cause its contents to be saved to TOML.
@@ -26,6 +36,17 @@ impl fmt::Debug for Password {
         } else {
             "<redacted>"
         })
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        if let Some(value) = &mut self.inline {
+            value.zeroize();
+        }
+        if let Some(value) = &mut self.external {
+            value.zeroize();
+        }
     }
 }
 
@@ -61,6 +82,10 @@ impl Password {
         self.as_str().is_empty()
     }
 
+    pub(crate) fn is_inline_empty(&self) -> bool {
+        self.inline.as_deref() == Some("")
+    }
+
     pub(crate) fn validate(
         &self,
         env: Option<&str>,
@@ -93,6 +118,9 @@ impl Password {
         dir: &Path,
         scope: &str,
     ) -> Result<()> {
+        if let Some(value) = &mut self.external {
+            value.zeroize();
+        }
         self.external = None;
         let value = if let Some(name) = env {
             std::env::var(name).map_err(|_| {
@@ -120,17 +148,22 @@ impl Password {
                 "client.password cannot be empty; omit it to prompt".into(),
             ));
         }
-        Self::check_connection_length(self.inline.as_deref().unwrap_or_default())
+        Self::check_connection_password(self.inline.as_deref().unwrap_or_default())
     }
 
     pub(crate) fn validate_connection(&self) -> Result<()> {
-        Self::check_connection_length(self.as_str())
+        Self::check_connection_password(self.as_str())
     }
 
-    fn check_connection_length(value: &str) -> Result<()> {
-        if value.len() > BCRYPT_MAX_BYTES {
+    fn check_connection_password(value: &str) -> Result<()> {
+        if !value.chars().all(password_char_allowed) {
             return Err(Error::Invalid(
-                "client password exceeds bcrypt's 72-byte limit".into(),
+                "client password may contain only printable ASCII characters".into(),
+            ));
+        }
+        if value.chars().count() > MAX_PASSWORD_CHARS {
+            return Err(Error::Invalid(
+                "client password must be at most 72 characters".into(),
             ));
         }
         Ok(())
@@ -170,15 +203,26 @@ fn read_password_file(path: &Path, scope: &str) -> Result<String> {
 }
 
 /// Produces a bcrypt hash. An empty password is stored as an empty hash,
-/// which means "no server password configured". bcrypt only consumes the
-/// first 72 bytes, so longer passwords are rejected instead of truncated.
+/// which means "no server password configured". New connection passwords are
+/// 8 to 72 printable ASCII characters so their length is exact in bytes.
 pub fn hash_password(password: &str) -> Result<String> {
     if password.is_empty() {
         return Ok(String::new());
     }
-    if password.len() > BCRYPT_MAX_BYTES {
+    if !password.chars().all(password_char_allowed) {
         return Err(Error::Password(
-            "bcrypt passwords are limited to 72 bytes".into(),
+            "connection passwords may contain only printable ASCII characters".into(),
+        ));
+    }
+    let length = password.chars().count();
+    if length < MIN_PASSWORD_CHARS {
+        return Err(Error::Password(
+            "connection passwords must be at least 8 characters".into(),
+        ));
+    }
+    if length > MAX_PASSWORD_CHARS {
+        return Err(Error::Password(
+            "connection passwords must be at most 72 characters".into(),
         ));
     }
     bcrypt::hash(password, bcrypt::DEFAULT_COST).map_err(|error| Error::Password(error.to_string()))
@@ -186,8 +230,12 @@ pub fn hash_password(password: &str) -> Result<String> {
 
 /// Verifies a password against the stored hash. A malformed or empty hash
 /// never matches a non-empty password; an empty hash matches only an empty
-/// password.
+/// password. Passwords beyond bcrypt's 72-byte limit are rejected instead of
+/// being silently truncated.
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
+    if password.len() > BCRYPT_MAX_BYTES {
+        return false;
+    }
     if stored_hash.is_empty() {
         return password.is_empty();
     }
@@ -218,8 +266,14 @@ mod tests {
     }
 
     #[test]
-    fn passwords_longer_than_bcrypt_support_are_rejected() {
+    fn passwords_outside_the_supported_range_are_rejected() {
+        assert!(hash_password(&"x".repeat(7)).is_err());
+        assert!(hash_password(&"x".repeat(8)).is_ok());
+        assert!(hash_password("密码密码密码密码").is_err());
+        assert!(hash_password("secret\ttab").is_err());
         assert!(hash_password(&"x".repeat(73)).is_err());
-        assert!(hash_password(&"x".repeat(72)).is_ok());
+        let hash = hash_password(&"x".repeat(72)).unwrap();
+        assert!(verify_password(&"x".repeat(72), &hash));
+        assert!(!verify_password(&"x".repeat(73), &hash));
     }
 }

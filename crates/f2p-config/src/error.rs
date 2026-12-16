@@ -29,7 +29,7 @@ pub enum Error {
     #[error("invalid configuration: {0}")]
     Invalid(String),
 
-    #[error("password hashing failed: {0}")]
+    #[error("invalid password: {0}")]
     Password(String),
 }
 

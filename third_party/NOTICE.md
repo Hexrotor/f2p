@@ -9,13 +9,15 @@ Each release archive includes `third_party/DEPENDENCIES.txt` with the names,
 versions, license declarations and source locations of the runtime crates for
 that target. It includes the license files shipped by those crates, grouping
 identical texts. Where upstream ships source headers instead, see the notices
-in that list and the accompanying `LICENSE-MIT` and `LICENSE-APACHE` texts.
+in that list. Additional third-party license texts are included under
+`third_party/LICENSE-*`. The `f2p-p2p` license texts are included at
+`third_party/f2p-p2p/LICENSE-MIT` and `third_party/f2p-p2p/LICENSE-APACHE`.
 The source for unmodified registry dependencies, including the MPL-2.0
 component `attohttpc`, is available from the versioned crates.io links there.
 
 Static Linux builds link musl libc under the MIT license. Its copyright and
-license text is in [LICENSE-musl](LICENSE-musl), included in release archives
-as `third_party/LICENSE-musl`.
+license text is included as `third_party/LICENSE-musl` in musl release
+archives.
 
 ## Vendored and patched crates
 
@@ -38,5 +40,5 @@ notices are retained in the source files.
 | yamux | 0.14.1 | Apache-2.0 OR MIT |
 | libp2p-yamux | 0.48.0 | MIT |
 
-See `Cargo.lock` for the full dependency resolution, including build and
-test dependencies that are not part of the runtime list.
+See `Cargo.lock` in the source repository for the full dependency resolution,
+including build and test dependencies that are not part of the runtime list.

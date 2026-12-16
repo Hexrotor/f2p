@@ -10,14 +10,19 @@ The wizard asks which role to use. The filename does not select the role.
 Generation writes the file and exits. Edit it, then start F2P without `-g`.
 Restart the affected instance after changing its configuration.
 
-Unknown keys are ignored with a warning on load. F2P refuses to rewrite a file
-containing them. Review the warnings before using a command that saves changes.
+Unknown keys are ignored with a warning on load. Commands that save changes to
+an existing configuration refuse to rewrite a file containing them; `f2p -g`
+overwrites an existing file only after confirmation. Review the warnings before
+saving changes. The file also contains the private key and possibly inline
+passwords, so treat it as a secret. On Unix, F2P writes configuration files with
+mode 0600. On Windows, keep the configuration in a private directory because it
+inherits the folder's permissions.
 
 ## Commands
 
 | Command | Effect |
 | --- | --- |
-| `f2p` | Use `config.toml` in the working directory. A missing file starts the wizard. |
+| `f2p` | Use `config.toml` in the working directory. A missing file starts the wizard in a terminal; non-interactive runs report how to create it. |
 | `f2p client.toml` | Same as `f2p -c client.toml`. |
 | `f2p -g -c server.toml` | Generate a new file and identity. Prompts before overwriting. |
 | `f2p --change-pwd -c server.toml` | Set or change the server password, save, and exit. Answering `n` removes it. |
@@ -28,7 +33,11 @@ containing them. Review the warnings before using a command that saves changes.
 
 `is_server = true` selects the server; `false` selects the client. Each peer
 has its own `identity.private_key` and `identity.peer_id`. An empty identity
-is generated and saved on startup. Share only the server's Peer ID.
+is generated and saved on startup. Share only the server's Peer ID. Generated
+files comment the fields that must not be edited by hand: the role
+(`is_server`), the local `identity` values, `client.server_id` (the server's
+Peer ID, not the local one), `server.password_hash` when set, and fields that
+must match on both ends.
 
 Set `client.server_id` to that ID. By default, F2P looks up the address in the
 DHT. If you know a reachable address, put `server_addrs` in `[client]`, **before**
@@ -49,8 +58,7 @@ supported.
 
 ## Services
 
-Server service names must be unique, including disabled entries. To forward both
-TCP and UDP for one service, set `protocol = ["tcp", "udp"]` in a single entry.
+Service names must be unique within each role, including disabled entries. Start with A-Z or a-z; use up to 64 characters in total from A-Z, a-z, 0-9, `.`, `_` or `-`. No whitespace is allowed. `target` and `local` must be valid `host:port` addresses with port 1 to 65535, at most 128 characters. To forward both TCP and UDP for one service, set `protocol = ["tcp", "udp"]` in a single entry.
 
 Repeat `[[server.services]]` and `[[client.services]]` for each mapping.
 See [Forward multiple services](../README.md#forward-multiple-services) for an
@@ -58,9 +66,9 @@ example where only `bedrock` requires a service password and uses both protocols
 
 | Field | Meaning |
 | --- | --- |
-| `name` | Give each server service a unique name. Use the same spelling on the client. |
-| `target` | Server only. Backend address, such as `192.168.1.10:22`. |
-| `local` | Client only. Listen address, such as `127.0.0.1:2222`. A non-loopback address can expose the service to other machines. |
+| `name` | Unique per role. Starts with A-Z or a-z; only A-Z, a-z, 0-9, `.`, `_` or `-`; 1 to 64 characters; the client must match the server exactly. |
+| `target` | Server only. Backend `host:port` address, such as `192.168.1.10:22` or `[2001:db8::1]:22`. |
+| `local` | Client only. Listen `host:port` address, such as `127.0.0.1:2222` or `[::1]:2222`. A non-loopback address can expose the service to other machines. |
 | `protocol` | `["tcp"]`, `["udp"]` or `["tcp", "udp"]`. The server must offer every requested protocol. |
 | `enabled` | Defaults to `false`. Enable the service on both ends. |
 | `password`, `password_env`, `password_file` | Optional [service password](#passwords). Choose at most one source per entry. Both ends must use the same value. |
@@ -70,7 +78,14 @@ example where only `bedrock` requires a service password and uses both protocols
 
 **Connection password.** Run `f2p --change-pwd` with the server configuration.
 The server stores a bcrypt hash in `server.password_hash` (empty means no password).
-The password is limited to 72 bytes. By default, the client prompts only when
+New connection passwords must be 8 to 72 printable ASCII characters; existing
+ASCII-password hashes remain valid.
+The setup wizard can also generate a random 16-character connection password,
+which it shows on the summary screen and once after saving; only the hash is
+written to the file. Wizard labels mark required fields with `*` and optional
+fields with `(optional)`. The client connection page can store an optional
+connection password, and the first-service page can store an optional service
+password; leave the field empty to skip it. By default, the client prompts only when
 required and keeps the entered password in memory for reconnects, never in TOML.
 
 For unattended use, add **one** of these lines to `[client]`, alongside `server_id`
@@ -86,7 +101,8 @@ password_env = "F2P_PASSWORD"      # Name of an environment variable
 accepts the same three options. For example, `bedrock` can use
 `password_file = "secrets/bedrock"` on one end and `password_env = "BEDROCK_PIN"`
 on the other. The values must match. Omitting all three leaves the service without
-an extra password; it does not inherit the connection password.
+an extra password; it does not inherit the connection password. Service passwords
+are compared directly and do not use the connection-password character or length rules.
 
 F2P reads the process environment (not `.env`) and password files at startup for
 the active mode and enabled services. A password file must be one UTF-8 line,
@@ -116,7 +132,7 @@ choice for each service.
 
 ### STUN
 
-Set `stun_servers` in the existing `[common]` section. Use at least two different `host:port` entries, or `[]` for the built-in list. If Google or Cloudflare is unreachable, these addresses are alternatives for networks in mainland China. Availability varies by network.
+Set `stun_servers` in the existing `[common]` section. Use at least two different `host:port` entries, or `[]` for the built-in list, which includes Google, Cloudflare, and mainland-China servers (miwifi, Bilibili and Mango TV). If some built-in servers are unreachable on your network, you can select a shorter list of at least two servers manually; availability varies by network.
 
 ```toml
 [common]

@@ -255,30 +255,34 @@ pub(crate) fn cached_interface_multiaddrs() -> Vec<Multiaddr> {
 
 /// Every interface address, with link-local IPv6 filtered out.
 ///
-/// Enumeration converts each interface address verbatim and the caller filters
-/// link-local IPv6; the two layers are fused here because this crate has only
-/// one consumer. Neither layer sorts — both the OS enumeration and
-/// `default_net::get_interfaces` return interfaces in system order.
+/// Enumeration only reads the OS address table; it must not trigger gateway
+/// probes (such as ARP lookups) because this runs on the actor thread. The
+/// link-local IPv6 filter matches the address manager's contract; the OS
+/// enumeration and `if_addrs::get_if_addrs` return addresses in system order.
 fn interface_multiaddrs() -> Vec<Multiaddr> {
     // Enumeration fails only when the OS address listing fails; that yields
     // an empty vector here, so the loopback fallback covers both cases.
-    let interfaces = default_net::get_interfaces();
-    if interfaces.is_empty() {
-        return vec![
-            "/ip4/127.0.0.1".parse().expect("loopback"),
-            "/ip6/::1".parse().expect("loopback"),
-        ];
-    }
+    let interfaces = match if_addrs::get_if_addrs() {
+        Ok(interfaces) if !interfaces.is_empty() => interfaces,
+        _ => {
+            return vec![
+                "/ip4/127.0.0.1".parse().expect("loopback"),
+                "/ip6/::1".parse().expect("loopback"),
+            ];
+        }
+    };
     let mut out = Vec::new();
     for iface in interfaces {
-        for v4 in &iface.ipv4 {
-            out.push(Multiaddr::empty().with(libp2p::multiaddr::Protocol::Ip4(v4.addr)));
-        }
-        for v6 in &iface.ipv6 {
-            if is_ip6_link_local(&v6.addr) {
-                continue;
+        match iface.addr {
+            if_addrs::IfAddr::V4(v4) => {
+                out.push(Multiaddr::empty().with(libp2p::multiaddr::Protocol::Ip4(v4.ip)));
             }
-            out.push(Multiaddr::empty().with(libp2p::multiaddr::Protocol::Ip6(v6.addr)));
+            if_addrs::IfAddr::V6(v6) => {
+                if is_ip6_link_local(&v6.ip) {
+                    continue;
+                }
+                out.push(Multiaddr::empty().with(libp2p::multiaddr::Protocol::Ip6(v6.ip)));
+            }
         }
     }
     out

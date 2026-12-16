@@ -10,6 +10,7 @@ use std::{
 
 use libp2p_identity::{Keypair, PeerId};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::{
     IdentityConfig, LocalServiceConfig, ServerConfig, ServiceConfig,
@@ -38,6 +39,77 @@ const MIN_ZSTD_MIN_B: i32 = 32;
 const MAX_ZSTD_MIN_B: i32 = 2048;
 const MIN_ZSTD_CHUNK_KB: i32 = 8;
 const MAX_ZSTD_CHUNK_KB: i32 = 128;
+pub const MAX_SERVICE_NAME_CHARS: usize = 64;
+pub const MAX_HOST_PORT_CHARS: usize = 128;
+
+/// Checks a service name shared by server and client entries. Names are ASCII
+/// identifiers: A-Z or a-z followed by A-Z, a-z, 0-9, '.', '_' or '-'.
+pub fn service_name_error(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("service name cannot be empty");
+    }
+    if name.chars().count() > MAX_SERVICE_NAME_CHARS {
+        return Some("service name must be at most 64 characters");
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Some("service name cannot contain whitespace");
+    }
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic())
+    {
+        return Some("service name must start with A-Z or a-z");
+    }
+    if !name.chars().all(service_name_char_allowed) {
+        return Some("service name may contain only A-Z, a-z, 0-9, '.', '_' and '-'");
+    }
+    None
+}
+
+pub fn service_name_char_allowed(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+}
+
+/// Checks a service target or listen address in `host:port` form.
+pub fn host_port_error(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        return Some("address cannot be empty");
+    }
+    if value.chars().count() > MAX_HOST_PORT_CHARS {
+        return Some("address must be at most 128 characters");
+    }
+    if let Ok(socket) = value.parse::<std::net::SocketAddr>() {
+        if socket.port() != 0 {
+            return None;
+        }
+        return Some("port must be between 1 and 65535");
+    }
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return Some("address must be host:port");
+    };
+    if host.is_empty() || host.contains(':') || host.starts_with('[') || host.ends_with(']') {
+        return Some("address must be host:port");
+    }
+    let valid_host = host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+    });
+    if !valid_host {
+        return Some("host may contain only A-Z, a-z, 0-9, '.', '-' and '_'");
+    }
+    if port.is_empty() || !port.chars().all(|character| character.is_ascii_digit()) {
+        return Some("port must be a number between 1 and 65535");
+    }
+    match port.parse::<u16>() {
+        Ok(port) if port != 0 => None,
+        _ => Some("port must be between 1 and 65535"),
+    }
+}
 
 const HEADER: &str = "\
 # f2p configuration
@@ -45,8 +117,12 @@ const HEADER: &str = "\
 # Keep this file private. Share the server Peer ID, not the private key.
 # Match services by name. Set enabled = true on both ends to forward a service.
 # target is reached from the server; local is bound on the client.
-# [client] and each service accept one of password (plain text), password_env
-# or password_file (relative to this config). Omit all three in [client] to prompt.
+# [client] and each service accept one password source; set at most one:
+#   password = \"secret\"
+#   password_env = \"F2P_PASSWORD\"
+#   password_file = \"secrets/password\"   # relative to this config, or absolute
+# Omit all three in [client] to prompt; omit them in a service for no extra password.
+# New connection passwords must be 8 to 72 printable ASCII characters.
 # server.compress: compress forwarded data streams (default true for servers).
 # service.compress: per-service override; omit to inherit the server setting.
 # common.zstd_level: 1..20 (default 15).
@@ -54,20 +130,189 @@ const HEADER: &str = "\
 # common.zstd_chunk_size_kb: 8..128 (default 32).
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigSection {
+    Top,
+    Identity,
+    Server,
+    Client,
+    ServerService,
+    ClientService,
+    Common,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlStringState {
+    Outside,
+    MultiBasic,
+    MultiLiteral,
+}
+
+/// Advances the multi-line string state across one generated TOML line, so a
+/// value containing `[section]` or `key = value` text cannot be mistaken for
+/// structure and have comments inserted inside it.
+fn advance_toml_string_state(line: &str, state: &mut TomlStringState) {
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match *state {
+            TomlStringState::MultiBasic => {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                } else if index + 3 <= bytes.len() && &bytes[index..index + 3] == b"\"\"\"" {
+                    *state = TomlStringState::Outside;
+                    index += 3;
+                } else {
+                    index += 1;
+                }
+            }
+            TomlStringState::MultiLiteral => {
+                if index + 3 <= bytes.len() && &bytes[index..index + 3] == b"'''" {
+                    *state = TomlStringState::Outside;
+                    index += 3;
+                } else {
+                    index += 1;
+                }
+            }
+            TomlStringState::Outside => match bytes[index] {
+                b'#' => break,
+                b'"' => {
+                    if index + 3 <= bytes.len() && &bytes[index..index + 3] == b"\"\"\"" {
+                        *state = TomlStringState::MultiBasic;
+                        index += 3;
+                    } else {
+                        index += 1;
+                        while index < bytes.len() {
+                            if bytes[index] == b'\\' {
+                                index += 2;
+                            } else if bytes[index] == b'"' {
+                                index += 1;
+                                break;
+                            } else {
+                                index += 1;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    if index + 3 <= bytes.len() && &bytes[index..index + 3] == b"'''" {
+                        *state = TomlStringState::MultiLiteral;
+                        index += 3;
+                    } else {
+                        index += 1;
+                        while index < bytes.len() {
+                            if bytes[index] == b'\'' {
+                                index += 1;
+                                break;
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+                _ => index += 1,
+            },
+        }
+    }
+}
+
+fn decorate_toml(body: &str, is_server: bool) -> String {
+    let mut out = String::with_capacity(body.len() + 1024);
+    let mut section = ConfigSection::Top;
+    let mut string_state = TomlStringState::Outside;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let starts_outside = string_state == TomlStringState::Outside;
+        if starts_outside && trimmed.starts_with('[') {
+            section = match trimmed {
+                "[identity]" => ConfigSection::Identity,
+                "[server]" => ConfigSection::Server,
+                "[client]" => ConfigSection::Client,
+                "[[server.services]]" => ConfigSection::ServerService,
+                "[[client.services]]" => ConfigSection::ClientService,
+                "[common]" => ConfigSection::Common,
+                _ => ConfigSection::Top,
+            };
+            if section == ConfigSection::Identity {
+                out.push_str("# Local identity. Do not edit; these values must stay consistent.\n");
+            }
+        } else if starts_outside
+            && !line.starts_with([' ', '\t'])
+            && !trimmed.is_empty()
+            && let Some((key, _)) = line.split_once('=')
+        {
+            let comment = match (section, key.trim()) {
+                (ConfigSection::Top, "is_server") => {
+                    "# Role for this file: true = server, false = client. Do not change it by hand."
+                }
+                (ConfigSection::Identity, "private_key") => {
+                    "# Secret key for this machine. Keep it private and do not edit it."
+                }
+                (ConfigSection::Identity, "peer_id") if is_server => {
+                    "# This machine's own Peer ID, derived from private_key. Do not edit; clients use it as server_id."
+                }
+                (ConfigSection::Identity, "peer_id") => {
+                    "# This machine's own Peer ID, derived from private_key. Do not edit, and do NOT use it as client.server_id."
+                }
+                (ConfigSection::Server, "password_hash") => {
+                    "# Bcrypt hash managed by `f2p --change-pwd`. Do not edit or replace it with a plaintext password."
+                }
+                (ConfigSection::Client, "server_id") => {
+                    "# The server's Peer ID from the server config. Do NOT use this machine's identity.peer_id here."
+                }
+                (ConfigSection::Client, "password") => {
+                    "# Plaintext connection password; keep this file private, or use password_env/password_file instead."
+                }
+                (ConfigSection::ServerService | ConfigSection::ClientService, "name") => {
+                    "# Service name; it must match on both ends."
+                }
+                (ConfigSection::ServerService | ConfigSection::ClientService, "protocol") => {
+                    "# Forwarded protocols; the server must offer every requested protocol."
+                }
+                (ConfigSection::ServerService | ConfigSection::ClientService, "password") => {
+                    "# Plaintext service password; keep this file private, or use password_env/password_file instead."
+                }
+                (ConfigSection::Common, "protocol") => {
+                    "# Wire protocol name; both ends must match. Not the service protocol list."
+                }
+                _ => "",
+            };
+            if !comment.is_empty() {
+                out.push_str(comment);
+                out.push('\n');
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+        advance_toml_string_state(line, &mut string_state);
+    }
+    out
+}
+
 /// Parses TOML without echoing the offending source line. A syntax error on
 /// the identity line must not print the private key to a terminal or log.
 fn parse_toml_tracked<T: serde::de::DeserializeOwned>(text: &str) -> Result<(T, Vec<String>)> {
-    let deserializer = toml::de::Deserializer::parse(text).map_err(toml_error)?;
+    let deserializer =
+        toml::de::Deserializer::parse(text).map_err(|error| toml_error(error, text))?;
     let mut unknown = Vec::new();
     let value = serde_ignored::deserialize(deserializer, |path| unknown.push(path.to_string()))
-        .map_err(toml_error)?;
+        .map_err(|error| toml_error(error, text))?;
     Ok((value, unknown))
 }
 
-fn toml_error(error: toml::de::Error) -> Error {
+fn toml_error(error: toml::de::Error, text: &str) -> Error {
     let location = error
         .span()
-        .map(|span| format!(" at byte {}", span.start))
+        .map(|span| {
+            let mut offset = span.start.min(text.len());
+            while offset > 0 && !text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            let prefix = &text[..offset];
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+            let column = text[line_start..offset].chars().count() + 1;
+            format!(" at line {line}, column {column}")
+        })
         .unwrap_or_default();
     Error::TomlDecode(format!("{}{location}", redact_quoted(error.message())))
 }
@@ -105,14 +350,14 @@ fn redact_quoted(message: &str) -> String {
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = std::path::absolute(path)?;
-        let text = fs::read_to_string(&path)?;
-        let mut config = Self::from_toml(&text)?;
+        let text = Zeroizing::new(fs::read_to_string(&path)?);
+        let mut config = Self::from_toml(text.as_str())?;
         config.config_dir = path.parent().unwrap_or(Path::new(".")).to_owned();
         Ok(config)
     }
 
     pub fn from_toml(text: &str) -> Result<Self> {
-        let raw: toml::Value = toml::from_str(text).map_err(toml_error)?;
+        let raw: toml::Value = toml::from_str(text).map_err(|error| toml_error(error, text))?;
         let (mut config, unknown): (Self, Vec<String>) = parse_toml_tracked(text)?;
         for key in &unknown {
             tracing::warn!(key = %key, "ignoring an unknown configuration key");
@@ -185,9 +430,11 @@ impl Config {
             }
             // The registry indexes all entries by name, including disabled ones.
             let mut names = HashSet::new();
-            for service in &self.server.services {
-                if service.name.is_empty() {
-                    return Err(Error::Invalid("service name cannot be empty".into()));
+            for (index, service) in self.server.services.iter().enumerate() {
+                if let Some(reason) = service_name_error(&service.name) {
+                    return Err(Error::Invalid(format!(
+                        "server.services[{index}]: {reason}"
+                    )));
                 }
                 if !names.insert(&service.name) {
                     return Err(Error::Invalid(format!(
@@ -201,12 +448,24 @@ impl Config {
                         service.name
                     )));
                 }
+                if let Some(reason) = host_port_error(&service.target) {
+                    return Err(Error::Invalid(format!(
+                        "service '{}' target {reason}",
+                        service.name
+                    )));
+                }
                 validate_protocols(&service.protocol, &service.name)?;
+                let scope = format!("server service '{}'", service.name);
                 service.password.validate(
                     service.password_env.as_deref(),
                     service.password_file.as_deref(),
-                    &format!("server service '{}'", service.name),
+                    &scope,
                 )?;
+                if service.password.is_inline_empty() {
+                    return Err(Error::Invalid(format!(
+                        "{scope}: inline password cannot be empty; omit it to disable"
+                    )));
+                }
             }
         } else {
             self.client.password.validate(
@@ -229,19 +488,40 @@ impl Config {
                     "client must have at least one local service".into(),
                 ));
             }
-            for service in &self.client.services {
-                if service.name.is_empty() {
-                    return Err(Error::Invalid("remote service name cannot be empty".into()));
+            let mut names = HashSet::new();
+            for (index, service) in self.client.services.iter().enumerate() {
+                if let Some(reason) = service_name_error(&service.name) {
+                    return Err(Error::Invalid(format!(
+                        "client.services[{index}]: {reason}"
+                    )));
+                }
+                if !names.insert(&service.name) {
+                    return Err(Error::Invalid(format!(
+                        "duplicate client service '{}'; list multiple protocols in one entry",
+                        service.name
+                    )));
                 }
                 if service.local.is_empty() {
                     return Err(Error::Invalid("local address cannot be empty".into()));
                 }
+                if let Some(reason) = host_port_error(&service.local) {
+                    return Err(Error::Invalid(format!(
+                        "service '{}' local {reason}",
+                        service.name
+                    )));
+                }
                 validate_protocols(&service.protocol, &service.name)?;
+                let scope = format!("client service '{}'", service.name);
                 service.password.validate(
                     service.password_env.as_deref(),
                     service.password_file.as_deref(),
-                    &format!("client service '{}'", service.name),
+                    &scope,
                 )?;
+                if service.password.is_inline_empty() {
+                    return Err(Error::Invalid(format!(
+                        "{scope}: inline password cannot be empty; omit it to disable"
+                    )));
+                }
             }
         }
         if !self.common.stun_servers.is_empty() {
@@ -364,13 +644,13 @@ impl Config {
     pub fn to_toml(&self) -> Result<String> {
         if !self.unknown_keys.is_empty() {
             return Err(Error::Invalid(format!(
-                "refusing to rewrite a configuration with unknown keys: {}",
-                self.unknown_keys.join(", ")
+                "refusing to rewrite a configuration with unknown keys: {:?}",
+                self.unknown_keys
             )));
         }
         // Generate only the active section, but never drop settings for the
         // other mode when saving an existing identity or password change.
-        let body = toml::to_string_pretty(&ConfigFile {
+        let body = Zeroizing::new(toml::to_string_pretty(&ConfigFile {
             is_server: self.is_server,
             identity: &self.identity,
             server: (self.is_server
@@ -382,8 +662,11 @@ impl Config {
                 || self.client != ClientConfig::default())
             .then_some(&self.client),
             common: &self.common,
-        })?;
-        Ok(format!("{HEADER}\n{body}"))
+        })?);
+        Ok(format!(
+            "{HEADER}\n{}",
+            decorate_toml(body.as_str(), self.is_server)
+        ))
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -394,7 +677,7 @@ impl Config {
         {
             fs::create_dir_all(parent)?;
         }
-        let text = self.to_toml()?;
+        let text = Zeroizing::new(self.to_toml()?);
         write_private_file(path, text.as_bytes())
     }
 }
@@ -816,6 +1099,122 @@ services = [
     }
 
     #[test]
+    fn validates_service_name_tokens_and_client_uniqueness() {
+        let mut config = Config::from_toml(SERVER_TOML).unwrap();
+        for good in ["ssh", "SSH", "ssh_1", "a.b-c"] {
+            config.server.services[0].name = good.into();
+            assert!(config.validate().is_ok(), "{good}");
+        }
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "1bad",
+            "-bad",
+            ".bad",
+            "_bad",
+            "a b",
+            "a/b",
+            "a\tb",
+            "a\nb",
+            "服务",
+            "\u{202e}ssh",
+            long.as_str(),
+        ] {
+            config.server.services[0].name = bad.into();
+            assert!(config.validate().is_err(), "{bad:?}");
+        }
+
+        let peer_id = GeneratedIdentity::generate().unwrap().peer_id;
+        let service = LocalServiceConfig {
+            name: "ssh".into(),
+            local: "127.0.0.1:2222".into(),
+            protocol: vec!["tcp".into()],
+            ..Default::default()
+        };
+        let client = Config {
+            is_server: false,
+            client: ClientConfig {
+                server_id: peer_id,
+                services: vec![service.clone(), service],
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let error = client.validate().unwrap_err().to_string();
+        assert!(error.contains("duplicate client service 'ssh'"), "{error}");
+
+        let mut config = Config::from_toml(SERVER_TOML).unwrap();
+        config.server.services[0].password = "".into();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("inline password cannot be empty"), "{error}");
+        config.server.services[0].password = "secret".into();
+        assert!(config.validate().is_ok());
+
+        for good in ["127.0.0.1:22", "localhost:8080", "[::1]:443", "my_host-1:1"] {
+            assert_eq!(host_port_error(good), None, "{good}");
+        }
+        for bad in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:+22",
+            "127.0.0.1:99999",
+            "a/b:22",
+            "服务:22",
+            "::1:22",
+            "host:-1",
+            "-host:22",
+            "a.-b:22",
+            "a-.b:22",
+            "example.com:22/",
+        ] {
+            assert!(host_port_error(bad).is_some(), "{bad:?}");
+        }
+        let long_address = format!("{}:22", "a".repeat(126));
+        assert!(host_port_error(&long_address).is_some());
+    }
+
+    #[test]
+    fn validation_reports_the_failing_service_index() {
+        let mut config = Config::from_toml(SERVER_TOML).unwrap();
+        let mut other = config.server.services[0].clone();
+        other.name = "1bad".into();
+        config.server.services.push(other);
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("server.services[1]: service name must start with A-Z or a-z"),
+            "{error}"
+        );
+
+        let peer_id = GeneratedIdentity::generate().unwrap().peer_id;
+        let service = LocalServiceConfig {
+            name: "ssh".into(),
+            local: "127.0.0.1:2222".into(),
+            protocol: vec!["tcp".into()],
+            ..Default::default()
+        };
+        let client = Config {
+            is_server: false,
+            client: ClientConfig {
+                server_id: peer_id,
+                services: vec![service.clone(), service],
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let error = client.validate().unwrap_err().to_string();
+        assert!(error.contains("duplicate client service 'ssh'"), "{error}");
+    }
+
+    #[test]
+    fn toml_errors_include_line_and_column() {
+        let message = Config::from_toml("is_server = true\n[oops")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("at line 2, column"), "{message}");
+    }
+
+    #[test]
     fn identity_save_preserves_the_other_mode_without_resolving_it() {
         let mut config = Config::from_toml(&format!(
             "{SERVER_TOML}\n[client]\npassword_file = 'not-used-in-server-mode'\n"
@@ -838,15 +1237,62 @@ services = [
     }
 
     #[test]
+    fn generated_config_comments_mark_protected_fields() {
+        let mut server_config = ServerConfig::with_examples();
+        server_config.password_hash = "hash".into();
+        let server = Config {
+            is_server: true,
+            identity: IdentityConfig {
+                private_key: "key".into(),
+                peer_id: "peer".into(),
+            },
+            server: server_config,
+            ..Config::default()
+        };
+        let text = server.to_toml().unwrap();
+        assert!(text.contains(
+            "# Secret key for this machine. Keep it private and do not edit it.\nprivate_key = "
+        ));
+        assert!(text.contains("# This machine's own Peer ID, derived from private_key. Do not edit; clients use it as server_id.\npeer_id = "));
+        assert!(text.contains("# Bcrypt hash managed by `f2p --change-pwd`. Do not edit"));
+
+        let client = Config {
+            is_server: false,
+            identity: IdentityConfig {
+                private_key: "key".into(),
+                peer_id: "peer".into(),
+            },
+            client: ClientConfig::with_examples("server-peer-id"),
+            ..Config::default()
+        };
+        let text = client.to_toml().unwrap();
+        assert!(text.contains("# This machine's own Peer ID, derived from private_key. Do not edit, and do NOT use it as client.server_id.\npeer_id = "));
+        assert!(text.contains("# The server's Peer ID from the server config. Do NOT use this machine's identity.peer_id here.\nserver_id = "));
+    }
+
+    #[test]
+    fn generated_config_comments_handle_multiline_values() {
+        let mut config = Config::from_toml(SERVER_TOML).unwrap();
+        let secret = "line1\n[identity]\nkey = value # not a comment\nline4";
+        config.server.services[0].password = secret.into();
+        let text = config.to_toml().unwrap();
+        assert!(text.contains("\"\"\""), "{text}");
+        let reloaded = Config::from_toml(&text).unwrap();
+        assert_eq!(reloaded.server.services[0].password.as_str(), secret);
+        assert_eq!(text.matches("# Local identity.").count(), 1);
+        assert_eq!(text.matches("# Bcrypt hash").count(), 0);
+    }
+
+    #[test]
     fn save_and_load_round_trip() {
         let mut config = Config::from_toml(SERVER_TOML).unwrap();
         config.ensure_identity().unwrap();
-        config.server.password_hash = crate::password::hash_password("secret").unwrap();
+        config.server.password_hash = crate::password::hash_password("secret12").unwrap();
         let text = config.to_toml().unwrap();
         let reloaded = Config::from_toml(&text).unwrap();
         assert_eq!(reloaded, config);
         assert!(text.contains("[[server.services]]"));
-        assert!(reloaded.server_password_matches("secret"));
+        assert!(reloaded.server_password_matches("secret12"));
         assert!(!reloaded.server_password_matches("wrong"));
     }
 

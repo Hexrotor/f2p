@@ -102,15 +102,32 @@ fn parse_mapped(value: &[u8]) -> Option<MappedAddr> {
     })
 }
 
-/// Sends one Binding request on an already-bound socket. The socket keeps its
-/// mapping, which is what lets a caller probe several servers from one port.
-pub async fn query_on(socket: &UdpSocket, server: &str, timeout: Duration) -> Result<MappedAddr> {
-    let resolved = tokio::net::lookup_host(server)
+/// Resolves the IPv4 endpoint of a STUN server.
+pub(crate) async fn resolve_ipv4(server: &str) -> Result<SocketAddr> {
+    tokio::net::lookup_host(server)
         .await
         .map_err(Error::Io)?
         .find(SocketAddr::is_ipv4)
-        .ok_or(Error::Stun("the server has no IPv4 address"))?;
+        .ok_or(Error::Stun("the server has no IPv4 address"))
+}
 
+/// Sends one Binding request on an already-bound socket. The socket keeps its
+/// mapping, which is what lets a caller probe several servers from one port.
+/// Resolution and the reply share one timeout budget.
+pub async fn query_on(socket: &UdpSocket, server: &str, timeout: Duration) -> Result<MappedAddr> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let resolved = tokio::time::timeout(timeout, resolve_ipv4(server))
+        .await
+        .map_err(|_| Error::Timeout("STUN resolve"))??;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    query_on_resolved(socket, resolved, remaining).await
+}
+
+pub(crate) async fn query_on_resolved(
+    socket: &UdpSocket,
+    resolved: SocketAddr,
+    timeout: Duration,
+) -> Result<MappedAddr> {
     let transaction: [u8; TRANSACTION_LEN] = rand::random();
     let request = binding_request(transaction);
     socket.send_to(&request, resolved).await?;
@@ -125,7 +142,7 @@ pub async fn query_on(socket: &UdpSocket, server: &str, timeout: Duration) -> Re
         let (length, source) = tokio::time::timeout(remaining, socket.recv_from(&mut buffer))
             .await
             .map_err(|_| Error::Timeout("STUN response"))??;
-        if source.ip() != resolved.ip() {
+        if source != resolved {
             continue;
         }
         match parse_response(&buffer[..length], transaction) {

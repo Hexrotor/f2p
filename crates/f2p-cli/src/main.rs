@@ -2,10 +2,12 @@
 
 mod logging;
 mod password;
+mod terminal;
+mod wizard;
 
 use std::{
     fmt::Write as _,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -14,16 +16,20 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use f2p_config::{
-    ClientConfig, CommonConfig, Config, GeneratedIdentity, IdentityConfig, ServerConfig,
+    ClientConfig, CommonConfig, Config, GeneratedIdentity, IdentityConfig, LocalServiceConfig,
+    Password, ServerConfig, ServiceConfig, host_port_error, service_name_error,
 };
 use f2p_core::{Client, ClientOptions, PasswordPrompt, PreparedConfig, Server};
 use f2p_net::Node;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const DHT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const DHT_WAIT_INTERVAL: Duration = Duration::from_millis(200);
+const DHT_READY_PEERS: usize = 5;
 const LISTEN_WAIT: Duration = Duration::from_secs(3);
 const LISTEN_POLL: Duration = Duration::from_millis(100);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const SHUTDOWN_FALLBACK: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -89,6 +95,10 @@ impl ShutdownSignal {
             let reason = wait_for_os_signal().await;
             password::request_cancel();
             let _ = sender.send(Some(reason));
+            std::thread::spawn(|| {
+                std::thread::sleep(SHUTDOWN_FALLBACK);
+                std::process::exit(0);
+            });
         });
         Self { reason: receiver }
     }
@@ -105,6 +115,12 @@ impl ShutdownSignal {
                 return "shutdown signal received";
             }
         }
+    }
+}
+
+async fn run_shutdown(cleanup: impl std::future::Future<Output = ()>) {
+    if tokio::time::timeout(SHUTDOWN_GRACE, cleanup).await.is_err() {
+        tracing::warn!("graceful shutdown timed out");
     }
 }
 
@@ -141,22 +157,35 @@ fn main() -> Result<()> {
             println!("Configuration left unchanged.");
             return Ok(());
         }
+        if !args.generate && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+            bail!(
+                "configuration file {} not found; run `f2p -g -c {}` in a terminal to create it",
+                path.display(),
+                path.display()
+            );
+        }
         println!("Generating new configuration...");
-        generate(&path)?;
+        let created_service = generate(&path)?;
         println!("Configuration generated: {}\n", path.display());
         println!("Setup complete! Run the program again to start.");
-        println!(
-            "All examples are disabled. Set enabled = true for the same service on both ends, then run f2p again."
-        );
+        match created_service {
+            Some(name) => println!(
+                "Service '{}' is enabled on this side. Create the same service on the other end, then run f2p again.",
+                logging::escape_controls(&name)
+            ),
+            None => println!(
+                "No service is enabled yet. Enable the same service on both ends, then run f2p again."
+            ),
+        }
         return Ok(());
     }
 
     let mut config =
         Config::load(&path).with_context(|| format!("could not load {}", path.display()))?;
+    logging::init(config.common.effective_log_level());
     for key in &config.unknown_keys {
         eprintln!("warning: ignoring unknown configuration key: {key}");
     }
-    logging::init(config.common.effective_log_level());
 
     if args.change_password {
         return change_password(&mut config, &path);
@@ -166,26 +195,40 @@ fn main() -> Result<()> {
     }
 
     let missing_identity = config.identity.private_key.is_empty();
-    let prepared = PreparedConfig::new(config)?;
+    let prepared = PreparedConfig::new(config)
+        .with_context(|| format!("invalid configuration in {}", path.display()))?;
     let config = prepared.config();
-    let server_addrs = if config.is_server || config.client.server_addrs.is_empty() {
+    let server_addrs = if config.is_server {
         None
     } else {
-        let mut parsed = Vec::with_capacity(config.client.server_addrs.len());
-        for address in &config.client.server_addrs {
-            parsed.push(
-                address
-                    .parse::<f2p_net::Multiaddr>()
-                    .with_context(|| format!("invalid client.server_addrs entry: {address}"))?,
-            );
+        #[cfg(debug_assertions)]
+        let forced_relay = forced_test_relay(&config.client.server_id)?;
+        #[cfg(not(debug_assertions))]
+        let forced_relay: Option<f2p_net::Multiaddr> = None;
+        if let Some(address) = forced_relay {
+            Some(vec![address])
+        } else if config.client.server_addrs.is_empty() {
+            None
+        } else {
+            let mut parsed = Vec::with_capacity(config.client.server_addrs.len());
+            for address in &config.client.server_addrs {
+                parsed.push(address.parse::<f2p_net::Multiaddr>().with_context(|| {
+                    format!(
+                        "invalid client.server_addrs entry in {}: {address}",
+                        path.display()
+                    )
+                })?);
+            }
+            Some(parsed)
         }
-        Some(parsed)
     };
     if missing_identity {
-        config.save(&path)?;
-        println!("Generated and saved a new identity in {}", path.display());
+        config
+            .save(&path)
+            .with_context(|| format!("failed to save configuration to {}", path.display()))?;
+        tracing::info!(path = %path.display(), "Generated and saved a new identity");
     }
-    println!("Loaded configuration from: {}", path.display());
+    tracing::info!(path = %path.display(), "Loaded configuration");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -220,7 +263,14 @@ async fn run(
     tokio::task::yield_now().await;
     if is_server {
         tracing::info!("Starting F2P Server");
-        let server = Server::start_prepared(prepared, Default::default()).await?;
+        let server = tokio::select! {
+            biased;
+            reason = shutdown.wait() => {
+                tracing::info!(reason = %reason, "Stopping server");
+                return Ok(());
+            }
+            result = Server::start_prepared(prepared, Default::default()) => result?,
+        };
         let node = server.node().clone();
         tracing::info!(id = %f2p_net::short_peer_id(&node.peer_id()), "Server created");
         let token = server.cancel_token();
@@ -240,21 +290,26 @@ async fn run(
             Ok::<(), anyhow::Error>(())
         };
         let startup_result = tokio::select! {
+            biased;
             reason = shutdown.wait() => {
-                logging::status_line("");
-                logging::status_line("Stopping server...");
                 tracing::info!(reason = %reason, "Stopping server");
                 token.cancel();
-                let _ = task.await;
-                node.close().await;
+                run_shutdown(async {
+                    let _ = task.await;
+                    node.close().await;
+                })
+                .await;
                 return Ok(());
             }
             result = startup => result,
         };
         if let Err(error) = startup_result {
             token.cancel();
-            let _ = task.await;
-            node.close().await;
+            run_shutdown(async {
+                let _ = task.await;
+                node.close().await;
+            })
+            .await;
             return Err(error);
         }
         let relay_task = TaskGuard::new(spawn_relay_watcher(node.clone()));
@@ -263,14 +318,16 @@ async fn run(
         }
 
         tokio::select! {
+            biased;
             reason = shutdown.wait() => {
                 relay_task.abort();
-                logging::status_line("");
-                logging::status_line("Stopping server...");
                 tracing::info!(reason = %reason, "Stopping server");
                 token.cancel();
-                let _ = task.await;
-                node.close().await;
+                run_shutdown(async {
+                    let _ = task.await;
+                    node.close().await;
+                })
+                .await;
             }
             result = &mut task => {
                 let outcome = result.context("server task failed")?;
@@ -283,15 +340,22 @@ async fn run(
         }
         Ok(())
     } else {
-        logging::status_line("Starting P2P Forward Client...");
-        let prompt: PasswordPrompt =
-            Arc::new(
-                || match password::read_password("Enter server password: ") {
-                    Ok(password::PasswordInput::Value(password)) => Ok(Some(password)),
-                    Ok(password::PasswordInput::Cancelled) => Ok(None),
-                    Err(error) => Err(error),
-                },
-            );
+        tracing::info!("Starting P2P Forward Client");
+        let prompt: PasswordPrompt = Arc::new(|| {
+            loop {
+                match password::read_password("Enter server password: ") {
+                    Ok(password::PasswordInput::Value(password)) => return Ok(Some(password)),
+                    Ok(password::PasswordInput::Cancelled) => return Ok(None),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::InvalidInput
+                            && io::stdin().is_terminal() =>
+                    {
+                        println!("{error}");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        });
         let ready: f2p_core::ClientReadyCallback = Arc::new(|config: &Config| {
             print_client_ready(config);
         });
@@ -303,15 +367,22 @@ async fn run(
             host: Default::default(),
             on_ready: Some(ready),
         };
-        let client = Client::start_prepared(prepared, options).await?;
+        let client = tokio::select! {
+            biased;
+            reason = shutdown.wait() => {
+                tracing::info!(reason = %reason, "Stopping client");
+                return Ok(());
+            }
+            result = Client::start_prepared(prepared, options) => result?,
+        };
         let node = client.node().clone();
         tracing::info!(id = %f2p_net::short_peer_id(&node.peer_id()), "Client created");
         if wait_for_dht {
             tokio::select! {
+                biased;
                 reason = shutdown.wait() => {
-                    logging::status_line("");
                     tracing::info!(reason = %reason, "Stopping client");
-                    node.close().await;
+                    run_shutdown(node.close()).await;
                     return Ok(());
                 }
                 _ = wait_for_dht_routing_table(&node) => {}
@@ -320,22 +391,24 @@ async fn run(
         let token = client.cancel_token();
         let mut task = tokio::spawn(client.run());
         tokio::select! {
+            biased;
             reason = shutdown.wait() => {
                 token.cancel();
-                let _ = task.await;
                 logging::wait_for_output();
-                logging::status_line("");
                 tracing::info!(reason = %reason, "Stopping client");
-                node.close().await;
+                run_shutdown(async {
+                    let _ = task.await;
+                    node.close().await;
+                })
+                .await;
             }
             result = &mut task => {
                 let outcome = result.context("client task failed")?;
                 match outcome {
                     Ok(()) => node.close().await,
                     Err(f2p_core::Error::PasswordCancelled) => {
-                        logging::status_line("");
                         tracing::info!(reason = "password input cancelled", "Stopping client");
-                        node.close().await;
+                        run_shutdown(node.close()).await;
                     }
                     Err(error) => {
                         node.close().await;
@@ -358,14 +431,62 @@ async fn wait_for_listen_addrs(node: &Node) -> Result<Vec<f2p_net::Multiaddr>> {
     Ok(addresses)
 }
 
+fn routing_table_ready(peers: usize) -> bool {
+    peers >= DHT_READY_PEERS
+}
+
+#[cfg(debug_assertions)]
+fn forced_test_relay(server_id: &str) -> Result<Option<f2p_net::Multiaddr>> {
+    if !std::env::var("F2P_TEST_FORCE_RELAY").is_ok_and(|value| value == "1") {
+        return Ok(None);
+    }
+    let raw = std::env::var("F2P_TEST_CIRCUIT_ADDR")
+        .context("F2P_TEST_FORCE_RELAY requires F2P_TEST_CIRCUIT_ADDR")?;
+    let address = parse_test_circuit_addr(&raw, server_id)?;
+    tracing::info!(
+        address = %f2p_net::short_multiaddr(&address),
+        "F2P_TEST_FORCE_RELAY: using circuit addr only"
+    );
+    Ok(Some(address))
+}
+
+#[cfg(any(debug_assertions, test))]
+fn parse_test_circuit_addr(raw: &str, server_id: &str) -> Result<f2p_net::Multiaddr> {
+    let address = raw.parse::<f2p_net::Multiaddr>().map_err(|_| {
+        anyhow!(
+            "invalid F2P_TEST_CIRCUIT_ADDR: {}",
+            logging::escape_controls(raw)
+        )
+    })?;
+    let expected = server_id
+        .parse::<f2p_net::PeerId>()
+        .map_err(|error| anyhow!("invalid configured server id: {error}"))?;
+    let mut after_circuit = false;
+    for protocol in address.iter() {
+        match protocol {
+            f2p_net::Protocol::P2pCircuit => after_circuit = true,
+            f2p_net::Protocol::P2p(peer) if after_circuit && peer != expected => {
+                return Err(anyhow!(
+                    "F2P_TEST_CIRCUIT_ADDR target peer does not match client.server_id"
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !after_circuit {
+        return Err(anyhow!("F2P_TEST_CIRCUIT_ADDR must contain /p2p-circuit"));
+    }
+    Ok(address)
+}
+
 async fn wait_for_dht_routing_table(node: &Node) {
-    logging::status_line("Bootstrapping DHT...");
-    logging::status_line("Waiting for DHT routing table...");
+    tracing::info!("Bootstrapping DHT");
+    tracing::info!("Waiting for DHT routing table");
     let deadline = tokio::time::Instant::now() + DHT_WAIT_TIMEOUT;
     loop {
         match node.routing_table_peers().await {
-            Ok(peers) if !peers.is_empty() => {
-                logging::status_line(&format!("DHT routing table ready ({} peers)", peers.len()));
+            Ok(peers) if routing_table_ready(peers.len()) => {
+                tracing::info!(peers = peers.len(), "DHT routing table ready");
                 return;
             }
             Ok(_) => {}
@@ -375,7 +496,7 @@ async fn wait_for_dht_routing_table(node: &Node) {
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            logging::status_line("Timeout waiting for DHT routing table, continuing...");
+            tracing::info!("Timeout waiting for DHT routing table, continuing");
             return;
         }
         tokio::time::sleep(DHT_WAIT_INTERVAL).await;
@@ -394,10 +515,7 @@ fn spawn_relay_watcher(node: Node) -> tokio::task::JoinHandle<()> {
                 .find(|address| address.to_string().contains("p2p-circuit"))
             {
                 let address = f2p_net::short_multiaddr(address);
-                logging::status_line(&format!(
-                    "Relay circuit reserved: {}",
-                    logging::escape_controls(&address)
-                ));
+                tracing::info!(%address, "Relay circuit reserved");
                 return;
             }
         }
@@ -495,49 +613,257 @@ fn client_ready_summary(config: &Config) -> String {
     out
 }
 
-fn generate(path: &std::path::Path) -> Result<()> {
-    println!("F2P Configuration Setup\n");
+fn generate(path: &std::path::Path) -> Result<Option<String>> {
     let identity = GeneratedIdentity::generate()?;
-    let is_server = ask_yes_no("Are you setting up a server? (y/n): ")?;
+    let node_peer_id = identity.peer_id.clone();
+    let draft = match wizard::try_run(&node_peer_id)? {
+        Some(draft) => draft,
+        None => {
+            println!("F2P Configuration Setup\n");
+            line_wizard()?
+        }
+    };
+    let wizard::SetupDraft {
+        is_server,
+        password_hash,
+        generated_password,
+        server_id,
+        client_password,
+        service,
+    } = draft;
+    let created_service = service.as_ref().map(|service| service.name.clone());
 
     let mut config = Config {
         is_server,
         identity: IdentityConfig {
             private_key: identity.private_key,
-            peer_id: identity.peer_id,
+            peer_id: node_peer_id,
         },
         common: CommonConfig::for_generation(),
         ..Config::default()
     };
 
-    let server_peer_id = if is_server {
+    if is_server {
         let mut server = ServerConfig::with_examples();
+        if let Some(password_hash) = password_hash {
+            server.password_hash = password_hash;
+        }
+        if let Some(service) = service {
+            server.services = vec![ServiceConfig {
+                name: service.name,
+                target: service.address,
+                password: service
+                    .password
+                    .map(|password| Password::from(password.as_str()))
+                    .unwrap_or_default(),
+                password_env: None,
+                password_file: None,
+                protocol: service.protocols,
+                enabled: true,
+                compress: None,
+            }];
+        }
+        config.server = server;
+    } else {
+        let server_id = server_id.ok_or_else(|| anyhow!("missing server Peer ID"))?;
+        let mut client = ClientConfig::with_examples(server_id);
+        if let Some(password) = client_password {
+            client.password = Password::from(password.as_str());
+        }
+        if let Some(service) = service {
+            client.services = vec![LocalServiceConfig {
+                name: service.name,
+                local: service.address,
+                password: service
+                    .password
+                    .map(|password| Password::from(password.as_str()))
+                    .unwrap_or_default(),
+                password_env: None,
+                password_file: None,
+                protocol: service.protocols,
+                enabled: true,
+            }];
+        }
+        config.client = client;
+    }
+
+    config.save(path)?;
+    if config.is_server {
+        if let Some(password) = &generated_password {
+            println!("\nGenerated connection password: {}", password.as_str());
+            println!("Give this password to clients to connect");
+        }
+        println!("\nServer Peer ID: {}", config.identity.peer_id);
+        println!("Give this Peer ID to clients to connect");
+    }
+    Ok(created_service)
+}
+
+fn line_wizard() -> Result<wizard::SetupDraft> {
+    let is_server = ask_yes_no("Are you setting up a server? (y/n): ")?;
+    let mut password_hash = None;
+    let mut server_id = None;
+    let mut client_password = None;
+    if is_server {
         if ask_yes_no("Do you want to set a password for authentication? (y/n): ")? {
             let Some(password) = prompt_new_password("Enter password: ", "Confirm password: ")?
             else {
                 bail!("Configuration cancelled by user");
             };
             let password = Zeroizing::new(password);
-            server.password_hash = f2p_config::hash_password(&password)?;
+            password_hash = Some(f2p_config::hash_password(&password)?);
             println!("Password set successfully");
         } else {
             println!("No password set - authentication disabled");
         }
-        config.server = server;
-        Some(config.identity.peer_id.clone())
     } else {
-        let server_id = ask_server_peer_id()?;
-        config.client = ClientConfig::with_examples(server_id);
-        println!("Note: You will be prompted for password when connecting to the server");
-        None
-    };
-
-    config.save(path)?;
-    if let Some(peer_id) = server_peer_id {
-        println!("\nServer Peer ID: {peer_id}");
-        println!("Give this Peer ID to clients to connect");
+        server_id = Some(ask_server_peer_id()?);
+        client_password = prompt_optional_connection_password()?;
+        if client_password.is_none() {
+            println!("Note: You will be prompted for password when connecting to the server");
+        }
     }
-    Ok(())
+    let service = prompt_first_service(is_server)?;
+    Ok(wizard::SetupDraft {
+        is_server,
+        password_hash,
+        generated_password: None,
+        server_id,
+        client_password,
+        service,
+    })
+}
+
+fn prompt_first_service(is_server: bool) -> Result<Option<wizard::ServiceDraft>> {
+    println!("\nCreate your first service");
+    let name = loop {
+        print!("Service name (leave empty to skip): ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            bail!("Configuration cancelled by user");
+        }
+        let value = line.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if let Some(reason) = service_name_error(value) {
+            println!("{reason}");
+            continue;
+        }
+        break value.to_string();
+    };
+    let address = if is_server {
+        ask_host_port(
+            "Target address on this server [127.0.0.1:22]: ",
+            "127.0.0.1:22",
+        )?
+    } else {
+        ask_host_port("Local listen address [127.0.0.1:2222]: ", "127.0.0.1:2222")?
+    };
+    let protocols = ask_protocols("Protocols (tcp, udp, or both) [tcp]: ")?;
+    let password = prompt_optional_service_password()?;
+    Ok(Some(wizard::ServiceDraft {
+        name,
+        address,
+        protocols,
+        password,
+    }))
+}
+
+fn prompt_optional_connection_password() -> Result<Option<Zeroizing<String>>> {
+    let Some(password) = read_password("Connection password (optional, Enter to skip): ")? else {
+        bail!("Configuration cancelled by user");
+    };
+    if password.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Zeroizing::new(password)))
+}
+
+fn prompt_optional_service_password() -> Result<Option<Zeroizing<String>>> {
+    loop {
+        match password::read_password_with_limit(
+            "Service password (optional, Enter to skip): ",
+            wizard::MAX_SERVICE_PASSWORD_CHARS,
+        ) {
+            Ok(password::PasswordInput::Cancelled) => bail!("Configuration cancelled by user"),
+            Ok(password::PasswordInput::Value(password)) if password.is_empty() => return Ok(None),
+            Ok(password::PasswordInput::Value(password)) => {
+                return Ok(Some(Zeroizing::new(password)));
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput && io::stdin().is_terminal() =>
+            {
+                println!("{error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn ask_default(prompt: &str, default: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    let read = io::stdin().read_line(&mut line)?;
+    if read == 0 {
+        bail!("Configuration cancelled by user");
+    }
+    let value = line.trim();
+    if value.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn ask_host_port(prompt: &str, default: &str) -> Result<String> {
+    loop {
+        let value = ask_default(prompt, default)?;
+        if host_port_error(&value).is_none() {
+            return Ok(value);
+        }
+        println!("Enter an address as host:port, for example 127.0.0.1:22.");
+    }
+}
+
+fn parse_protocols(input: &str) -> Option<Vec<String>> {
+    let mut tcp = false;
+    let mut udp = false;
+    for token in input
+        .to_ascii_lowercase()
+        .split(|character: char| {
+            character == ',' || character == '+' || character == '/' || character.is_whitespace()
+        })
+        .filter(|token| !token.is_empty())
+    {
+        match token {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            "both" => {
+                tcp = true;
+                udp = true;
+            }
+            _ => return None,
+        }
+    }
+    match (tcp, udp) {
+        (true, true) => Some(vec!["tcp".into(), "udp".into()]),
+        (true, false) => Some(vec!["tcp".into()]),
+        (false, true) => Some(vec!["udp".into()]),
+        (false, false) => None,
+    }
+}
+
+fn ask_protocols(prompt: &str) -> Result<Vec<String>> {
+    loop {
+        let value = ask_default(prompt, "tcp")?;
+        match parse_protocols(&value) {
+            Some(protocols) => return Ok(protocols),
+            None => println!("Enter tcp, udp, or both."),
+        }
+    }
 }
 
 fn change_password(config: &mut Config, path: &std::path::Path) -> Result<()> {
@@ -580,6 +906,7 @@ fn regenerate_identity(config: &mut Config, path: &std::path::Path) -> Result<()
     }
     println!("Regenerating server identity...");
     let identity = GeneratedIdentity::generate()?;
+    config.identity.private_key.zeroize();
     config.identity.private_key = identity.private_key;
     config.identity.peer_id = identity.peer_id.clone();
     config.save(path).context("failed to save config")?;
@@ -591,28 +918,47 @@ fn regenerate_identity(config: &mut Config, path: &std::path::Path) -> Result<()
 }
 
 fn read_password(prompt: &str) -> Result<Option<String>> {
-    match password::read_password(prompt)? {
-        password::PasswordInput::Value(password) => Ok(Some(password)),
-        password::PasswordInput::Cancelled => Ok(None),
+    loop {
+        match password::read_password(prompt) {
+            Ok(password::PasswordInput::Value(password)) => return Ok(Some(password)),
+            Ok(password::PasswordInput::Cancelled) => return Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput && io::stdin().is_terminal() =>
+            {
+                println!("{error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
 fn prompt_new_password(prompt: &str, confirmation: &str) -> Result<Option<String>> {
-    let Some(password) = read_password(prompt)? else {
-        return Ok(None);
-    };
-    let password = Zeroizing::new(password);
-    if password.is_empty() {
-        bail!("password cannot be empty");
+    loop {
+        let Some(password) = read_password(prompt)? else {
+            return Ok(None);
+        };
+        let password = Zeroizing::new(password);
+        if password.is_empty() {
+            println!("Password cannot be empty.");
+            continue;
+        }
+        if password.chars().count() < f2p_config::MIN_PASSWORD_CHARS {
+            println!(
+                "Password must be at least {} characters.",
+                f2p_config::MIN_PASSWORD_CHARS
+            );
+            continue;
+        }
+        let Some(confirmed) = read_password(confirmation)? else {
+            return Ok(None);
+        };
+        let confirmed = Zeroizing::new(confirmed);
+        if password.as_str() != confirmed.as_str() {
+            println!("Passwords do not match.");
+            continue;
+        }
+        return Ok(Some(password.as_str().to_owned()));
     }
-    let Some(confirmed) = read_password(confirmation)? else {
-        return Ok(None);
-    };
-    let confirmed = Zeroizing::new(confirmed);
-    if password.as_str() != confirmed.as_str() {
-        bail!("passwords do not match");
-    }
-    Ok(Some(password.as_str().to_owned()))
 }
 
 fn ask(prompt: &str) -> Result<String> {
@@ -675,6 +1021,33 @@ mod tests {
 
     fn short_peer(peer: &str) -> String {
         f2p_net::short_peer_id(&peer.parse().unwrap())
+    }
+
+    #[test]
+    fn test_circuit_address_must_target_the_configured_server() {
+        let relay = GeneratedIdentity::generate().unwrap().peer_id;
+        let server = GeneratedIdentity::generate().unwrap().peer_id;
+        let other = GeneratedIdentity::generate().unwrap().peer_id;
+        let valid = format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{server}");
+        assert!(parse_test_circuit_addr(&valid, &server).is_ok());
+        let bare = format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay}/p2p-circuit");
+        assert!(parse_test_circuit_addr(&bare, &server).is_ok());
+        let wrong = format!("/ip4/127.0.0.1/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{other}");
+        assert!(parse_test_circuit_addr(&wrong, &server).is_err());
+        let plain = format!("/ip4/127.0.0.1/tcp/4001/p2p/{server}");
+        assert!(parse_test_circuit_addr(&plain, &server).is_err());
+        let rejected = parse_test_circuit_addr("not\nan address", &server).unwrap_err();
+        assert!(!rejected.to_string().contains('\n'));
+        let unknown = parse_test_circuit_addr("/bad\ntoken/tcp/1", &server).unwrap_err();
+        assert!(!format!("{unknown:#}").contains('\n'));
+    }
+
+    #[test]
+    fn routing_table_waits_for_five_peers() {
+        assert!(!routing_table_ready(0));
+        assert!(!routing_table_ready(DHT_READY_PEERS - 1));
+        assert!(routing_table_ready(DHT_READY_PEERS));
+        assert!(routing_table_ready(DHT_READY_PEERS + 1));
     }
 
     #[test]

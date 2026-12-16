@@ -66,7 +66,7 @@ jobs:
 
       - name: Cache musl cross toolchains
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/f2p-musl-cross
           key: musl-cross-toolchains-v2
@@ -143,12 +143,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           archives=(
-            "f2p_${GITHUB_REF_NAME}_linux_amd64.tar.gz"
-            "f2p_${GITHUB_REF_NAME}_linux_arm64.tar.gz"
-            "f2p_${GITHUB_REF_NAME}_linux_armv7.tar.gz"
-            "f2p_${GITHUB_REF_NAME}_linux_amd64_static.tar.gz"
-            "f2p_${GITHUB_REF_NAME}_linux_arm64_static.tar.gz"
-            "f2p_${GITHUB_REF_NAME}_linux_armv7_static.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_glibc_amd64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_glibc_arm64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_glibc_armv7.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_musl_amd64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_musl_arm64.tar.gz"
+            "f2p_${GITHUB_REF_NAME}_linux_musl_armv7.tar.gz"
             "f2p_${GITHUB_REF_NAME}_android_arm64.tar.gz"
             "f2p_${GITHUB_REF_NAME}_android_armv7.tar.gz"
             "f2p_${GITHUB_REF_NAME}_darwin_arm64.tar.gz"

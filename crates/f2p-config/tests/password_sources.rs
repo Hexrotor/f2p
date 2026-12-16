@@ -88,7 +88,13 @@ fn password_files_are_relative_to_the_config_and_never_inlined() {
         );
         config.save(&path).unwrap();
         let saved = fs::read_to_string(&path).unwrap();
-        assert_eq!(saved.matches("password_file = ").count(), 2);
+        assert_eq!(
+            saved
+                .lines()
+                .filter(|line| line.starts_with("password_file = "))
+                .count(),
+            2
+        );
         assert!(!saved.contains("file-secret"));
         assert!(!format!("{config:?}").contains("file-secret"));
     }
@@ -135,7 +141,13 @@ fn resolve_environment_at_startup() {
         "env-service-secret"
     );
     let saved = config.to_toml().unwrap();
-    assert_eq!(saved.matches("password_env = ").count(), 2);
+    assert_eq!(
+        saved
+            .lines()
+            .filter(|line| line.starts_with("password_env = "))
+            .count(),
+        2
+    );
     for secret in ["env-secret", "env-service-secret"] {
         assert!(!saved.contains(secret));
         assert!(!format!("{config:?}").contains(secret));

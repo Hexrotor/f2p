@@ -45,7 +45,20 @@ pub async fn discover_gateway() -> Option<Device> {
     if let Some(u) = upnp {
         nats.push(Device::Upnp(u));
     }
-    select(nats, default_gateway()).await
+    // The default gateway only breaks ties between multiple devices. Reading
+    // it touches the full interface table (and, on Windows, ARP probes for
+    // every gateway), so skip it when there is nothing to choose between and
+    // keep the blocking call off the async runtime.
+    let gateway = if nats.len() > 1 {
+        match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(default_gateway)).await
+        {
+            Ok(Ok(gateway)) => gateway,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    select(nats, gateway).await
 }
 
 /// The default gateway, used only by the multi-device selection.

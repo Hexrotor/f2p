@@ -1,9 +1,10 @@
 //! Loopback forwarding through a client and server to TCP and UDP echo targets.
 
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -44,25 +45,32 @@ async fn wait_listen_addrs(node: &f2p_net::Node) -> Vec<f2p_net::Multiaddr> {
 }
 
 async fn bind_pair() -> (TcpListener, UdpSocket) {
-    // Windows can reserve different port ranges for UDP and TCP. Let the
-    // UDP allocator choose first, then verify TCP can use the same number.
-    let mut retries = 15;
-    loop {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        match TcpListener::bind(addr).await {
-            Ok(tcp) => return (tcp, udp),
-            Err(e) => {
-                let unavailable = e.kind() == std::io::ErrorKind::AddrInUse
-                    || (cfg!(windows) && e.raw_os_error() == Some(10013));
-                assert!(
-                    unavailable && retries > 0,
-                    "could not reserve {addr} for both TCP and UDP: {e}"
-                );
-                retries -= 1;
+    // Windows can reserve different port ranges for UDP and TCP, including
+    // large blocks of the ephemeral range. Probe explicit loopback ports
+    // instead of asking either allocator for a random port.
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    let mut last_error = None;
+    for _ in 0..2000 {
+        let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 10000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 20_000 + offset));
+        let tcp = match TcpListener::bind(addr).await {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
             }
+        };
+        match UdpSocket::bind(addr).await {
+            Ok(udp) => return (tcp, udp),
+            Err(error) => last_error = Some(error),
         }
     }
+    panic!(
+        "could not reserve a loopback port for both TCP and UDP: {}",
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "no port available".to_string())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

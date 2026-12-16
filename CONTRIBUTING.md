@@ -61,7 +61,7 @@ use Python 3.10 or later. For example, on Linux x86-64:
 
 ```sh
 cargo build --release --locked -p f2p-cli --target x86_64-unknown-linux-gnu
-python3 scripts/package-release.py x86_64-unknown-linux-gnu v0.3.2
+python3 scripts/package-release.py x86_64-unknown-linux-gnu v0.3.3
 ```
 
 The archive in `dist/` includes a `third_party/DEPENDENCIES.txt` generated

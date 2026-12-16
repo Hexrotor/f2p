@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 f2p-config = { path = "../f2p-config" }
 f2p-core = { path = "../f2p-core" }
 f2p-net = { path = "../f2p-net" }
+rand = "0.10"
 time = { version = "0.3", features = ["local-offset"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"

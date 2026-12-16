@@ -3,8 +3,9 @@
 mod query;
 
 use libp2p::{
-    PeerId, Swarm, autonat, identify,
+    PeerId, Swarm, autonat, dcutr, identify,
     kad::{self, QueryId},
+    relay,
     swarm::SwarmEvent,
 };
 
@@ -19,6 +20,15 @@ use crate::{
 // `crate::dht::refresh::RT_FREEZE_TIMEOUT`, where the refresh pass's
 // completion arms it.
 
+/// How long a relay limit may wait for its circuit connection before it is
+/// treated as abandoned. Circuit upgrades normally complete within a second.
+const PENDING_RELAY_LIMIT_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn purge_pending_relay_limits(queue: &mut Vec<super::state::PendingRelayLimit>) {
+    let now = tokio::time::Instant::now();
+    queue.retain(|entry| now.duration_since(entry.at) < PENDING_RELAY_LIMIT_TTL);
+}
+
 /// Attach a relay-negotiated limit to the circuit connection it belongs to.
 ///
 /// The limit and the connection arrive on different events, and their order is
@@ -29,12 +39,15 @@ use crate::{
 /// second circuit to the same peer reuses or replaces the first — so
 /// `(peer, direction)` identifies the target. If the connection is not up yet,
 /// the limit is parked and the `ConnectionEstablished` arm claims it.
+///
+/// Returns the connection id when the connection was already present, so the
+/// caller can log the circuit once its address is known.
 fn pair_relay_limit(
     state: &mut State,
     peer: PeerId,
     direction: crate::conn_info::ConnDirection,
     limit: Option<super::state::RelayLimit>,
-) {
+) -> Option<libp2p::swarm::ConnectionId> {
     let existing = state
         .conns
         .iter()
@@ -45,13 +58,45 @@ fn pair_relay_limit(
             let record = state.conns.get_mut(&id).expect("looked up by id");
             record.limited = limit.is_some();
             record.limit = limit;
+            Some(id)
         }
-        None => state
-            .pending_relay_limits
-            .entry(peer)
-            .or_default()
-            .push(limit),
+        None => {
+            let queue = state
+                .pending_relay_limits
+                .entry((peer, direction))
+                .or_default();
+            purge_pending_relay_limits(queue);
+            queue.push(super::state::PendingRelayLimit {
+                limit,
+                at: tokio::time::Instant::now(),
+            });
+            None
+        }
     }
+}
+
+/// Log a relayed circuit once both its connection and limit are known, with
+/// the circuit's own multiaddr rather than only a peer id.
+fn log_relayed_connection(state: &State, connection_id: libp2p::swarm::ConnectionId) {
+    let Some(record) = state.conns.get(&connection_id) else {
+        return;
+    };
+    let direction = match record.direction {
+        crate::conn_info::ConnDirection::Inbound => "inbound",
+        crate::conn_info::ConnDirection::Outbound => "outbound",
+    };
+    let address = match record.direction {
+        crate::conn_info::ConnDirection::Inbound => record.local.as_ref().unwrap_or(&record.remote),
+        crate::conn_info::ConnDirection::Outbound => &record.remote,
+    };
+    tracing::debug!(
+        peer = %crate::short_peer_id(&record.peer),
+        connection_id = %connection_id,
+        direction,
+        address = %crate::redact_peer_addrs(&address.to_string()),
+        limited = record.limited,
+        "relay circuit established"
+    );
 }
 
 /// Claim a parked relay limit for a connection that has just been established.
@@ -61,15 +106,22 @@ fn pair_relay_limit(
 fn take_relay_limit(
     state: &mut State,
     peer: PeerId,
+    direction: crate::conn_info::ConnDirection,
     relayed: bool,
 ) -> Option<Option<super::state::RelayLimit>> {
     if !relayed {
         return None;
     }
-    let queue = state.pending_relay_limits.get_mut(&peer)?;
-    let limit = queue.pop();
+    let key = (peer, direction);
+    let queue = state.pending_relay_limits.get_mut(&key)?;
+    purge_pending_relay_limits(queue);
+    let limit = if queue.is_empty() {
+        None
+    } else {
+        Some(queue.remove(0).limit)
+    };
     if queue.is_empty() {
-        state.pending_relay_limits.remove(&peer);
+        state.pending_relay_limits.remove(&key);
     }
     limit
 }
@@ -120,6 +172,13 @@ pub(crate) fn handle_event(
             endpoint,
             ..
         } => {
+            tracing::trace!(
+                peer = %crate::short_peer_id(&peer_id),
+                connection_id = %connection_id,
+                relayed = endpoint.is_relayed(),
+                listener = endpoint.is_listener(),
+                "connection established"
+            );
             if let Some(dial) = state.pending_dials.remove(&connection_id) {
                 // Every caller that joined the in-flight dial observes the
                 // same result.
@@ -210,6 +269,11 @@ pub(crate) fn handle_event(
             // its `send_back_addr` is a bare `/p2p/<peer>`, while the
             // listener's address carries `/p2p-circuit`.
             let is_listener = endpoint.is_listener();
+            let direction = if is_listener {
+                crate::conn_info::ConnDirection::Inbound
+            } else {
+                crate::conn_info::ConnDirection::Outbound
+            };
             let local = match &endpoint {
                 libp2p::core::ConnectedPoint::Listener { local_addr, .. } => {
                     Some(local_addr.clone())
@@ -226,22 +290,19 @@ pub(crate) fn handle_event(
                     // connection never takes one.
                     limited: false,
                     limit: None,
-                    direction: if is_listener {
-                        crate::conn_info::ConnDirection::Inbound
-                    } else {
-                        crate::conn_info::ConnDirection::Outbound
-                    },
+                    direction,
                     remote: raw_remote,
                     local,
                     opened: std::time::SystemTime::now(),
                 },
             );
             if endpoint.is_relayed()
-                && let Some(parked) = take_relay_limit(state, peer_id, true)
+                && let Some(parked) = take_relay_limit(state, peer_id, direction, true)
             {
                 let record = state.conns.get_mut(&connection_id).expect("just inserted");
                 record.limited = parked.is_some();
                 record.limit = parked;
+                log_relayed_connection(state, connection_id);
             }
             // A connection change updates the AutoNAT peer view.
             // `Connectedness` is `Connected` only when at least one connection
@@ -267,9 +328,24 @@ pub(crate) fn handle_event(
             connection_id,
             ..
         } => {
+            tracing::trace!(
+                peer = %crate::short_peer_id(&peer_id),
+                connection_id = %connection_id,
+                "connection closed"
+            );
             // Drop the connection record first: connectedness is computed from
             // the live set, and the AutoNATv2 check below reads it.
-            state.conns.remove(&connection_id);
+            let closed = state.conns.remove(&connection_id);
+            if let Some(record) = &closed
+                && record.relayed
+                && !state.conns.values().any(|other| {
+                    other.peer == peer_id && other.relayed && other.direction == record.direction
+                })
+            {
+                state
+                    .pending_relay_limits
+                    .remove(&(peer_id, record.direction));
+            }
             if let Some(list) = state.peer_conns.get_mut(&peer_id) {
                 list.retain(|(id, _)| *id != connection_id);
                 if list.is_empty() {
@@ -308,6 +384,34 @@ pub(crate) fn handle_event(
             error,
             ..
         } => {
+            // DCUtR's direct-connection attempts dial the same relayed peer
+            // while the circuit stays up; log those failures at debug so the
+            // per-address cause (timeout, handshake timeout, refused) is
+            // visible without enabling the swarm crate's own debug logs.
+            if let Some(p) = peer_id
+                && state
+                    .conns
+                    .values()
+                    .any(|record| record.peer == p && record.relayed)
+            {
+                tracing::debug!(
+                    peer = %crate::short_peer_id(&p),
+                    connection_id = %connection_id,
+                    error = %crate::redact_peer_addrs(&error.to_string()),
+                    "direct connection attempt to relayed peer failed"
+                );
+            }
+            if let Some(p) = peer_id
+                && !state.conns.values().any(|record| {
+                    record.peer == p
+                        && record.relayed
+                        && record.direction == crate::conn_info::ConnDirection::Outbound
+                })
+            {
+                state
+                    .pending_relay_limits
+                    .remove(&(p, crate::conn_info::ConnDirection::Outbound));
+            }
             // A failed dial adds backoff for the addresses it carried, unless
             // a connection to the peer succeeded in the meantime. The swarm
             // reports one error per dial attempt, not per address, so every
@@ -473,12 +577,14 @@ pub(crate) fn handle_event(
                 duration: l.duration(),
                 data_in_bytes: l.data_in_bytes(),
             });
-            pair_relay_limit(
+            if let Some(id) = pair_relay_limit(
                 state,
                 dst_peer_id,
                 crate::conn_info::ConnDirection::Outbound,
                 limit,
-            );
+            ) {
+                log_relayed_connection(state, id);
+            }
         }
         // An inbound circuit's limit arrives before its connection for the same
         // reason: the listener reports `InboundCircuitEstablished` when the
@@ -492,12 +598,14 @@ pub(crate) fn handle_event(
                 duration: l.duration(),
                 data_in_bytes: l.data_in_bytes(),
             });
-            pair_relay_limit(
+            if let Some(id) = pair_relay_limit(
                 state,
                 src_peer_id,
                 crate::conn_info::ConnDirection::Inbound,
                 limit,
-            );
+            ) {
+                log_relayed_connection(state, id);
+            }
         }
         // Local reachability change: the DHT mode and the relay finder move
         // together.
@@ -507,9 +615,45 @@ pub(crate) fn handle_event(
         // AutoNAT reports Private/Unknown, and to server mode with the finder
         // stopped when it reports Public.
         SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::StatusChanged {
+            old,
             new,
-            ..
-        })) => super::event_helpers::on_reachability_changed(swarm, state, new),
+        })) => {
+            tracing::debug!(?old, ?new, "AutoNAT status changed");
+            super::event_helpers::on_reachability_changed(swarm, state, new)
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::Dcutr(dcutr::Event {
+            remote_peer_id,
+            result,
+        })) => match result {
+            Ok(connection) => {
+                tracing::debug!(
+                    peer = %crate::short_peer_id(&remote_peer_id),
+                    connection_id = %connection,
+                    "DCUtR direct upgrade succeeded"
+                );
+            }
+            Err(error) => {
+                let error = crate::redact_peer_addrs(&error.to_string());
+                tracing::debug!(
+                    peer = %crate::short_peer_id(&remote_peer_id),
+                    error = %error,
+                    "DCUtR direct upgrade failed"
+                );
+            }
+        },
+        SwarmEvent::ExternalAddrConfirmed { address } => {
+            let address = crate::redact_peer_addrs(&address.to_string());
+            tracing::debug!(address = %address, "external address confirmed");
+        }
+        SwarmEvent::ExternalAddrExpired { address } => {
+            let address = crate::redact_peer_addrs(&address.to_string());
+            tracing::debug!(address = %address, "external address expired");
+        }
+        SwarmEvent::Behaviour(BehaviourEvent::RelayServer(relay::Event::StatusChanged {
+            status,
+        })) => {
+            tracing::debug!(?status, "relay server status changed");
+        }
         _ => {}
     }
 }

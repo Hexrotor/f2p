@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package an f2p release binary, guides and target-specific notices."""
+"""Package an f2p release binary and license notices."""
 
 import argparse
 import json
@@ -11,18 +11,18 @@ import zipfile
 from pathlib import Path
 
 CROSS_TARGETS = {
-    "aarch64-unknown-linux-gnu": "linux_arm64",
-    "armv7-unknown-linux-gnueabihf": "linux_armv7",
-    "x86_64-unknown-linux-musl": "linux_amd64_static",
-    "aarch64-unknown-linux-musl": "linux_arm64_static",
-    "armv7-unknown-linux-musleabihf": "linux_armv7_static",
+    "aarch64-unknown-linux-gnu": "linux_glibc_arm64",
+    "armv7-unknown-linux-gnueabihf": "linux_glibc_armv7",
+    "x86_64-unknown-linux-musl": "linux_musl_amd64",
+    "aarch64-unknown-linux-musl": "linux_musl_arm64",
+    "armv7-unknown-linux-musleabihf": "linux_musl_armv7",
     "aarch64-linux-android": "android_arm64",
     "armv7-linux-androideabi": "android_armv7",
 }
 
 TARGETS = {
     **CROSS_TARGETS,
-    "x86_64-unknown-linux-gnu": "linux_amd64",
+    "x86_64-unknown-linux-gnu": "linux_glibc_amd64",
     "x86_64-pc-windows-msvc": "windows_amd64",
     "aarch64-apple-darwin": "darwin_arm64",
 }
@@ -135,10 +135,12 @@ def package(target, version):
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp, "DEPENDENCIES.txt")
         report.write_text(notices(target), encoding="utf-8", newline="\n")
-        paths = [Path(p) for p in ("LICENSE", "README.md", "README_zh-cn.md",
-                                   "CONTRIBUTING.md", "SECURITY.md", "third_party/NOTICE.md")]
-        paths.extend(sorted(Path("docs").rglob("*.md")))
-        paths.extend(sorted(Path("third_party").glob("LICENSE*")))
+        paths = [Path(p) for p in ("LICENSE", "third_party/NOTICE.md")]
+        paths.extend(
+            path
+            for path in sorted(Path("third_party").glob("LICENSE*"))
+            if "-musl" in target or path.name != "LICENSE-musl"
+        )
         files = {p.as_posix(): p for p in paths}
         files[binary.name] = binary
         files["third_party/DEPENDENCIES.txt"] = report
@@ -163,6 +165,6 @@ def package(target, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("version", help="version tag matching f2p-cli (e.g. v0.3.2)")
+    parser.add_argument("version", help="version tag matching f2p-cli (e.g. v0.3.3)")
     args = parser.parse_args()
     package(args.target, args.version)

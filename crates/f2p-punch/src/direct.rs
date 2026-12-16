@@ -403,9 +403,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn token_authentication_and_stream_round_trip() {
-        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_socket = crate::test_support::bind_loopback().await;
         let server_addr = server_socket.local_addr().unwrap();
-        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_socket = crate::test_support::bind_loopback().await;
 
         let token = session_token();
         let server = DirectEndpoint::listen(server_socket, token).unwrap();
@@ -431,9 +431,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wrong_token_is_rejected() {
-        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_socket = crate::test_support::bind_loopback().await;
         let server_addr = server_socket.local_addr().unwrap();
-        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_socket = crate::test_support::bind_loopback().await;
 
         let server = DirectEndpoint::listen(server_socket, [1u8; TOKEN_LEN]).unwrap();
         let client = DirectEndpoint::dial(client_socket).unwrap();

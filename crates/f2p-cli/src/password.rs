@@ -1,13 +1,15 @@
 //! Cancellable password input for terminals and piped stdin.
 
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Duration,
 };
+
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
@@ -32,40 +34,83 @@ pub enum PasswordInput {
 }
 
 pub fn read_password(prompt: &str) -> io::Result<PasswordInput> {
+    read_password_with_limit(prompt, f2p_config::MAX_PASSWORD_CHARS)
+}
+
+pub fn read_password_with_limit(prompt: &str, max_chars: usize) -> io::Result<PasswordInput> {
     let _suspended = crate::logging::suspend();
     if cancel_requested() {
         return Ok(PasswordInput::Cancelled);
     }
-    if io::stdin().is_terminal() {
-        read_terminal_password(prompt)
+    let input = if io::stdin().is_terminal() {
+        read_terminal_password(prompt, max_chars)?
     } else {
-        read_piped_password(prompt)
+        read_piped_password(prompt, max_chars)?
+    };
+    match input {
+        PasswordInput::Value(mut password) => {
+            if password.chars().count() > max_chars {
+                password.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("password must be at most {max_chars} characters"),
+                ));
+            }
+            if !password.chars().all(f2p_config::password_char_allowed) {
+                password.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "password may contain only printable ASCII characters",
+                ));
+            }
+            Ok(PasswordInput::Value(password))
+        }
+        PasswordInput::Cancelled => Ok(PasswordInput::Cancelled),
     }
 }
 
-#[cfg(unix)]
-use zeroize::Zeroize;
-use zeroize::Zeroizing;
-
 /// Reads one line from a pipe without blocking the async runtime or ignoring
-/// shutdown requests. A detached reader thread stays blocked on stdin if the
-/// process is cancelled; the process exits once the main thread returns.
-fn read_piped_password(prompt: &str) -> io::Result<PasswordInput> {
+/// shutdown requests. The read is bounded so an unterminated pipe cannot grow
+/// memory without limit. A detached reader thread stays blocked on stdin if
+/// the process is cancelled; the process exits once the main thread returns.
+fn read_piped_password(prompt: &str, max_chars: usize) -> io::Result<PasswordInput> {
     print!("{prompt}");
     io::stdout().flush()?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut line = Zeroizing::new(String::new());
-        let result = match io::stdin().read_line(&mut line) {
-            Ok(0) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "no password provided",
-            )),
-            Ok(_) => Ok(PasswordInput::Value(
-                line.trim_end_matches(['\r', '\n']).to_string(),
-            )),
-            Err(error) => Err(error),
-        };
+        let result = (|| -> io::Result<PasswordInput> {
+            let mut bytes = Zeroizing::new(Vec::with_capacity(max_chars + 3));
+            let limit = (max_chars + 3) as u64;
+            let mut stdin = io::stdin().lock();
+            let read = (&mut stdin).take(limit).read_until(b'\n', &mut bytes)?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "no password provided",
+                ));
+            }
+            let end = if bytes.ends_with(b"\n") {
+                let mut end = bytes.len() - 1;
+                if end > 0 && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                end
+            } else {
+                bytes.len()
+            };
+            if end > max_chars {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("password must be at most {max_chars} characters"),
+                ));
+            }
+            let password = std::str::from_utf8(&bytes[..end])
+                .map(str::to_owned)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "password is not valid UTF-8")
+                })?;
+            Ok(PasswordInput::Value(password))
+        })();
         let _ = sender.send(result);
     });
     let result = loop {
@@ -124,7 +169,7 @@ fn utf8_password(mut bytes: Zeroizing<Vec<u8>>) -> io::Result<PasswordInput> {
 }
 
 #[cfg(unix)]
-fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
+fn read_terminal_password(prompt: &str, max_chars: usize) -> io::Result<PasswordInput> {
     use std::mem;
 
     extern "C" fn mark_cancel(signal: libc::c_int) {
@@ -160,58 +205,90 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
         restored: false,
     };
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        let _ = termios.restore();
+        drop(signals);
+        let signal = PENDING_SIGNAL.swap(0, Ordering::AcqRel);
+        if signal != 0 {
+            unsafe {
+                libc::raise(signal);
+            }
+        }
+        return Err(error);
     }
 
     let outcome: io::Result<PasswordInput> = (|| {
         let mut password = Zeroizing::new(Vec::new());
+        let mut pending: Option<u8> = None;
+        let mut overflow = false;
         loop {
             if cancel_requested() {
                 return Ok(PasswordInput::Cancelled);
             }
-            let mut pollfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
+            let byte = if let Some(byte) = pending.take() {
+                byte
+            } else {
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let polled = unsafe { libc::poll(&mut pollfd, 1, 100) };
+                if polled < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if polled == 0 {
+                    continue;
+                }
+                let mut byte = 0u8;
+                let read = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+                if read < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected end of file",
+                    ));
+                }
+                byte
             };
-            let polled = unsafe { libc::poll(&mut pollfd, 1, 100) };
-            if polled < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if polled == 0 {
-                continue;
-            }
-            let mut byte = 0u8;
-            let read = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
-            if read < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected end of file",
-                ));
-            }
             match byte {
-                b'\r' | b'\n' => return utf8_password(password),
+                b'\r' | b'\n' => {
+                    if overflow {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("password must be at most {max_chars} characters"),
+                        ));
+                    }
+                    return utf8_password(password);
+                }
                 0x03 => return Ok(PasswordInput::Cancelled),
-                0x04 if password.is_empty() => {
+                0x04 if password.is_empty() && !overflow => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "unexpected end of file",
                     ));
                 }
                 0x04 => {}
-                0x7f | 0x08 => pop_utf8_char(&mut password),
-                0x15 => password.clear(),
+                0x7f | 0x08 => {
+                    pop_utf8_char(&mut password);
+                    if password.len() < max_chars {
+                        overflow = false;
+                    }
+                }
+                0x15 => {
+                    password.clear();
+                    overflow = false;
+                }
                 0x17 => {
                     while password.last().is_some_and(|b| b.is_ascii_whitespace()) {
                         pop_utf8_char(&mut password);
@@ -221,6 +298,14 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
                     {
                         pop_utf8_char(&mut password);
                     }
+                    if password.len() < max_chars {
+                        overflow = false;
+                    }
+                }
+                0x1b => pending = skip_terminal_escape(fd),
+                byte if byte < 0x20 => {}
+                _ if password.len() >= max_chars => {
+                    overflow = true;
                 }
                 byte => password.push(byte),
             }
@@ -238,6 +323,47 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
         }
     }
     outcome
+}
+
+#[cfg(unix)]
+fn skip_terminal_escape(fd: libc::c_int) -> Option<u8> {
+    let poll_input = |timeout: i32| -> bool {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let polled = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+            if polled < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return polled > 0;
+        }
+    };
+    let read_byte = || -> Option<u8> {
+        let mut byte = 0u8;
+        let read = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+        (read == 1).then_some(byte)
+    };
+    if !poll_input(20) {
+        return None;
+    }
+    let first = read_byte()?;
+    if first != b'[' && first != b'O' {
+        return Some(first);
+    }
+    for _ in 0..8 {
+        if !poll_input(20) {
+            return None;
+        }
+        match read_byte() {
+            Some(byte) if (0x40..=0x7e).contains(&byte) => return None,
+            Some(_) => {}
+            None => return None,
+        }
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -305,11 +431,12 @@ impl Drop for TermiosGuard {
 }
 
 #[cfg(windows)]
-fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
+fn read_terminal_password(prompt: &str, max_chars: usize) -> io::Result<PasswordInput> {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-        ENABLE_PROCESSED_INPUT, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS,
+        ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE,
+        ENABLE_WINDOW_INPUT, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
         INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleCtrlHandler,
         SetConsoleMode,
     };
@@ -357,8 +484,14 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
         return Err(io::Error::last_os_error());
     }
     let _ctrl = CtrlHandlerGuard;
-    let raw_mode =
-        original_mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
+    let raw_mode = (original_mode
+        & !(ENABLE_ECHO_INPUT
+            | ENABLE_LINE_INPUT
+            | ENABLE_PROCESSED_INPUT
+            | ENABLE_MOUSE_INPUT
+            | ENABLE_QUICK_EDIT_MODE))
+        | ENABLE_WINDOW_INPUT
+        | ENABLE_EXTENDED_FLAGS;
     if unsafe { SetConsoleMode(handle, raw_mode) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -369,6 +502,7 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
 
     let outcome: io::Result<PasswordInput> = (|| {
         let mut units = Zeroizing::new(Vec::new());
+        let mut overflow = false;
         loop {
             if cancel_requested() {
                 return Ok(PasswordInput::Cancelled);
@@ -400,6 +534,12 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
             for _ in 0..key.wRepeatCount.max(1) {
                 match character {
                     0x0D | 0x0A => {
+                        if overflow {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("password must be at most {max_chars} characters"),
+                            ));
+                        }
                         let password = String::from_utf16(units.as_slice()).map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -409,15 +549,23 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
                         return Ok(PasswordInput::Value(password));
                     }
                     0x03 => return Ok(PasswordInput::Cancelled),
-                    0x04 if units.is_empty() => {
+                    0x04 if units.is_empty() && !overflow => {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected end of file",
                         ));
                     }
                     0x04 => {}
-                    0x08 | 0x7F => pop_utf16_char(&mut units),
-                    0x15 => units.clear(),
+                    0x08 | 0x7F => {
+                        pop_utf16_char(&mut units);
+                        if units.len() < max_chars {
+                            overflow = false;
+                        }
+                    }
+                    0x15 => {
+                        units.clear();
+                        overflow = false;
+                    }
                     0x17 => {
                         while units.last().is_some_and(|unit| {
                             char::from_u32(u32::from(*unit)).is_some_and(char::is_whitespace)
@@ -430,8 +578,18 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
                             }
                             pop_utf16_char(&mut units);
                         }
+                        if units.len() < max_chars {
+                            overflow = false;
+                        }
                     }
-                    character => units.push(character),
+                    character if character >= 0x20 => {
+                        if units.len() >= max_chars {
+                            overflow = true;
+                        } else {
+                            units.push(character);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -443,7 +601,7 @@ fn read_terminal_password(prompt: &str) -> io::Result<PasswordInput> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_terminal_password(_prompt: &str) -> io::Result<PasswordInput> {
+fn read_terminal_password(_prompt: &str, _max_chars: usize) -> io::Result<PasswordInput> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "interactive password input is not supported on this platform",

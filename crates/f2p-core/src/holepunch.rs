@@ -21,6 +21,8 @@ pub const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SIGNAL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CLIENT_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const STUN_TIMEOUT: Duration = Duration::from_secs(3);
+const STUN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+const STUN_CALL_BUDGET: Duration = Duration::from_secs(6);
 
 pub fn stun_servers(config: &Config) -> Vec<String> {
     if config.common.stun_servers.is_empty() {
@@ -39,11 +41,18 @@ pub async fn detect_nat(config: &Config) -> Result<NatInfo> {
         .map_err(Error::Punch)
 }
 
-/// Tries the configured STUN servers in order for a fresh mapping.
+/// Tries the configured STUN servers in order for a fresh mapping within a
+/// bounded overall budget.
 pub async fn create_socket(servers: &[String]) -> Result<(UdpSocket, MappedAddr)> {
+    let deadline = tokio::time::Instant::now() + STUN_CALL_BUDGET;
     let mut last = None;
     for server in servers {
-        match create_punch_socket(server, STUN_TIMEOUT).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = STUN_ATTEMPT_TIMEOUT.min(remaining);
+        match create_punch_socket(server, timeout).await {
             Ok(value) => return Ok(value),
             Err(error) => last = Some(error),
         }
@@ -54,11 +63,23 @@ pub async fn create_socket(servers: &[String]) -> Result<(UdpSocket, MappedAddr)
     })
 }
 
-/// Tries the configured STUN servers in order for an easy-symmetric array.
-pub async fn create_array(servers: &[String]) -> Result<(SocketArray, PortWindow)> {
+/// Tries the configured STUN servers in order for an easy-symmetric array
+/// within a bounded overall budget. Returns the public IPv4 address observed
+/// by the array probes, which must match across all probes.
+pub async fn create_array(
+    servers: &[String],
+    incremental: bool,
+) -> Result<(SocketArray, PortWindow, std::net::Ipv4Addr)> {
+    let deadline = tokio::time::Instant::now() + STUN_CALL_BUDGET;
     let mut last = None;
     for server in servers {
-        match SocketArray::create_with_base(BOTH_EASY_SOCKETS, server, STUN_TIMEOUT).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // create_with_base bounds resolution and its three probes together.
+        let timeout = STUN_TIMEOUT.min(remaining);
+        match SocketArray::create_with_base(BOTH_EASY_SOCKETS, server, timeout, incremental).await {
             Ok(value) => return Ok(value),
             Err(error) => last = Some(error),
         }

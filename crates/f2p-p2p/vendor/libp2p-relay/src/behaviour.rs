@@ -409,9 +409,15 @@ impl Behaviour {
         ConnectionEstablished {
             peer_id,
             connection_id,
+            endpoint,
             ..
         }: ConnectionEstablished,
     ) {
+        // Relayed connections use `dummy::ConnectionHandler`; notifying them of
+        // a status change would panic in `Either::on_behaviour_event`.
+        if endpoint.is_relayed() {
+            return;
+        }
         self.connections
             .entry(peer_id)
             .or_default()

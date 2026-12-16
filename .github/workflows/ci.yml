@@ -52,7 +52,7 @@ jobs:
 
       - name: Cache musl cross toolchains
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/f2p-musl-cross
           key: musl-cross-toolchains-v2

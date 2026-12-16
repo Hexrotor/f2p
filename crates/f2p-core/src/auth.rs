@@ -64,6 +64,11 @@ async fn decide_request(
     if password_hash.is_empty() {
         return Ok(true);
     }
+    if password.chars().count() > f2p_config::MAX_PASSWORD_CHARS
+        || !password.chars().all(f2p_config::password_char_allowed)
+    {
+        return Ok(false);
+    }
 
     let password = Zeroizing::new(password.to_owned());
     let hash = password_hash.to_string();
@@ -188,7 +193,7 @@ mod tests {
     async fn accepts_the_configured_password() {
         let (mut server, mut client) = pair();
         let limit = tokio::sync::Semaphore::new(1);
-        let hash = f2p_config::hash_password("secret").unwrap();
+        let hash = f2p_config::hash_password("secret12").unwrap();
         let server_task = async {
             server_authenticate_stream(&mut server, &hash, &limit)
                 .await
@@ -199,7 +204,7 @@ mod tests {
                 client_wait_for_password(&mut client).await.unwrap(),
                 "the server must announce the password requirement"
             );
-            client_authenticate(&mut client, "secret").await.unwrap();
+            client_authenticate(&mut client, "secret12").await.unwrap();
         };
         tokio::join!(server_task, client_task);
     }
@@ -216,7 +221,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (_, result) = tokio::join!(server_task, client_authenticate(&mut client, "secret"));
+        let (_, result) = tokio::join!(server_task, client_authenticate(&mut client, "secret12"));
         assert!(matches!(
             result,
             Err(Error::Timeout("authentication request"))
@@ -227,7 +232,7 @@ mod tests {
     async fn rejects_a_wrong_password() {
         let (mut server, mut client) = pair();
         let limit = tokio::sync::Semaphore::new(1);
-        let hash = f2p_config::hash_password("secret").unwrap();
+        let hash = f2p_config::hash_password("secret12").unwrap();
         let server_task = async {
             assert!(matches!(
                 server_authenticate_stream(&mut server, &hash, &limit).await,
@@ -238,6 +243,28 @@ mod tests {
             assert!(client_wait_for_password(&mut client).await.unwrap());
             assert!(matches!(
                 client_authenticate(&mut client, "wrong").await,
+                Err(Error::Authentication(_))
+            ));
+        };
+        tokio::join!(server_task, client_task);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_password_longer_than_the_bcrypt_limit() {
+        let (mut server, mut client) = pair();
+        let limit = tokio::sync::Semaphore::new(1);
+        let prefix = "x".repeat(72);
+        let hash = f2p_config::hash_password(&prefix).unwrap();
+        let server_task = async {
+            assert!(matches!(
+                server_authenticate_stream(&mut server, &hash, &limit).await,
+                Err(Error::Authentication(_))
+            ));
+        };
+        let client_task = async {
+            assert!(client_wait_for_password(&mut client).await.unwrap());
+            assert!(matches!(
+                client_authenticate(&mut client, &format!("{prefix}y")).await,
                 Err(Error::Authentication(_))
             ));
         };
