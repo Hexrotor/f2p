@@ -23,44 +23,52 @@ pub struct NatInfo {
 
 /// Queries the configured servers from one socket, then probes the first
 /// responding server from fresh sockets to learn the allocation step. The
-/// whole call is bounded by twice `timeout`; each STUN exchange uses at most
-/// one second so unreachable servers cannot consume the budget serially.
+/// whole call is bounded by twice `timeout`. When fewer than two samples have
+/// been collected, initial queries and retries may use the full budget; once
+/// two samples exist, extra endpoints may use only the first half, keeping the
+/// second half for fresh allocation probes. Each STUN exchange uses at most
+/// one second (extra endpoints at most 500 ms) so unreachable servers cannot
+/// consume the budget serially.
 pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
     if servers.len() < 2 {
         return Err(Error::Invalid("at least two STUN servers are required"));
     }
 
-    let deadline = Instant::now() + timeout.saturating_mul(2);
+    let started = Instant::now();
+    let deadline = started + timeout.saturating_mul(2);
+    let sample_deadline = started + timeout;
     let query_cap = timeout.min(Duration::from_secs(1));
+    let extra_cap = query_cap.min(Duration::from_millis(500));
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     let mut samples: Vec<(usize, String, std::net::SocketAddr, MappedAddr)> = Vec::new();
     let mut failed: Vec<(usize, String, std::net::SocketAddr)> = Vec::new();
     let mut attempted = HashSet::new();
-    let mut extra_successes = 0usize;
+    let mut unprobed_endpoints = false;
     for (server_index, server) in servers.iter().enumerate() {
-        if samples.len() >= 2 && extra_successes >= 2 {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let is_extra = samples.len() >= 2;
+        let phase_deadline = if is_extra { sample_deadline } else { deadline };
+        let remaining = phase_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            unprobed_endpoints = true;
             break;
         }
-        let endpoint = match tokio::time::timeout(
-            query_cap.min(remaining),
-            stun::resolve_ipv4(server),
-        )
-        .await
-        {
-            Ok(Ok(endpoint)) => endpoint,
-            Ok(Err(error)) => {
-                tracing::debug!(server = %server, %error, "STUN resolve failed");
-                continue;
-            }
-            Err(_) => {
-                tracing::debug!(server = %server, "STUN resolve timed out");
-                continue;
-            }
-        };
+        let cap = if is_extra { extra_cap } else { query_cap };
+        let truncated_resolve = remaining < cap;
+        let endpoint =
+            match tokio::time::timeout(cap.min(remaining), stun::resolve_ipv4(server)).await {
+                Ok(Ok(endpoint)) => endpoint,
+                Ok(Err(error)) => {
+                    tracing::debug!(server = %server, %error, "STUN resolve failed");
+                    continue;
+                }
+                Err(_) => {
+                    tracing::debug!(server = %server, "STUN resolve timed out");
+                    if truncated_resolve {
+                        unprobed_endpoints = true;
+                    }
+                    continue;
+                }
+            };
         if !attempted.insert(endpoint) {
             tracing::debug!(
                 server = %server,
@@ -69,12 +77,13 @@ pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
             );
             continue;
         }
-        let is_extra = samples.len() >= 2;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = phase_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            unprobed_endpoints = true;
             break;
         }
-        let query_timeout = query_cap.min(remaining);
+        let truncated_query = remaining < cap;
+        let query_timeout = cap.min(remaining);
         match stun::query_on_resolved(&socket, endpoint, query_timeout).await {
             Ok(mapped) => {
                 tracing::debug!(
@@ -84,20 +93,20 @@ pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
                     "STUN sample"
                 );
                 samples.push((server_index, server.clone(), endpoint, mapped));
-                if is_extra {
-                    extra_successes += 1;
-                }
                 if samples.len() >= 2 {
                     let unique_ips = samples
                         .iter()
                         .map(|(_, _, _, mapped)| mapped.ip)
                         .collect::<HashSet<_>>();
-                    if unique_ips.len() > 1 || extra_successes >= 2 {
+                    if unique_ips.len() > 1 {
                         break;
                     }
                 }
             }
             Err(error) => {
+                if truncated_query {
+                    unprobed_endpoints = true;
+                }
                 tracing::debug!(server = %server, endpoint = %endpoint, %error, "STUN query failed");
                 failed.push((server_index, server.clone(), endpoint));
             }
@@ -107,8 +116,10 @@ pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
         for (server_index, server, endpoint) in failed {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                unprobed_endpoints = true;
                 break;
             }
+            let truncated = remaining < query_cap;
             let query_timeout = query_cap.min(remaining);
             match stun::query_on_resolved(&socket, endpoint, query_timeout).await {
                 Ok(mapped) => {
@@ -125,6 +136,9 @@ pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
                     }
                 }
                 Err(error) => {
+                    if truncated {
+                        unprobed_endpoints = true;
+                    }
                     tracing::debug!(server = %server, endpoint = %endpoint, %error, retry = true, "STUN query failed");
                 }
             }
@@ -166,11 +180,18 @@ pub async fn detect(servers: &[String], timeout: Duration) -> Result<NatInfo> {
         return Ok(info);
     }
     if ports.iter().all(|port| *port == ports[0]) {
-        info.nat_type = NatType::Cone;
+        // If the budget ended before every endpoint was tried, equal ports
+        // could still hide another exit IP; stay conservative.
+        info.nat_type = if unprobed_endpoints {
+            NatType::SymmetricHard
+        } else {
+            NatType::Cone
+        };
         tracing::debug!(
             nat = ?info.nat_type,
             public = %format!("{}:{}", info.public_ip, info.public_port),
             endpoints = samples.len(),
+            unprobed = unprobed_endpoints,
             "NAT classified"
         );
         return Ok(info);
@@ -503,21 +524,71 @@ mod tests {
 
     #[tokio::test]
     async fn dead_extra_endpoints_do_not_hide_a_later_multi_exit_ip() {
-        let first = scripted_stun_server(vec![Some((Ipv4Addr::LOCALHOST, 40_000))]).await;
+        let first = scripted_stun_server(vec![
+            Some((Ipv4Addr::LOCALHOST, 40_000)),
+            Some((Ipv4Addr::LOCALHOST, 40_002)),
+            Some((Ipv4Addr::LOCALHOST, 40_003)),
+            Some((Ipv4Addr::LOCALHOST, 40_004)),
+        ])
+        .await;
         let second = scripted_stun_server(vec![Some((Ipv4Addr::LOCALHOST, 40_001))]).await;
         let dead_one = silent_stun_server().await;
         let dead_two = silent_stun_server().await;
+        let dead_three = silent_stun_server().await;
         let other_exit =
-            scripted_stun_server(vec![Some((Ipv4Addr::new(127, 0, 0, 2), 40_002))]).await;
+            scripted_stun_server(vec![Some((Ipv4Addr::new(127, 0, 0, 2), 40_005))]).await;
         let info = detect(
             &[
                 first.to_string(),
                 second.to_string(),
                 dead_one.to_string(),
                 dead_two.to_string(),
+                dead_three.to_string(),
                 other_exit.to_string(),
             ],
             Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.nat_type, NatType::SymmetricHard);
+    }
+
+    #[tokio::test]
+    async fn initial_samples_can_use_the_whole_budget() {
+        let dead_one = silent_stun_server().await;
+        let dead_two = silent_stun_server().await;
+        let first = stun_server(0).await;
+        let second = stun_server(0).await;
+        let info = detect(
+            &[
+                dead_one.to_string(),
+                dead_two.to_string(),
+                first.to_string(),
+                second.to_string(),
+            ],
+            Duration::from_millis(1500),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.nat_type, NatType::Cone);
+    }
+
+    #[tokio::test]
+    async fn budget_exhausted_before_all_endpoints_is_conservative() {
+        let first = stun_server(0).await;
+        let second = stun_server(0).await;
+        let dead_one = silent_stun_server().await;
+        let dead_two = silent_stun_server().await;
+        let unprobed = silent_stun_server().await;
+        let info = detect(
+            &[
+                first.to_string(),
+                second.to_string(),
+                dead_one.to_string(),
+                dead_two.to_string(),
+                unprobed.to_string(),
+            ],
+            Duration::from_secs(1),
         )
         .await
         .unwrap();
@@ -676,7 +747,7 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Ok(Err(Error::Stun(_)))));
-        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(started.elapsed() < Duration::from_millis(1500));
     }
 
