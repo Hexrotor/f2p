@@ -58,6 +58,11 @@ pub enum Error {
     #[error("invalid server address: {0}")]
     InvalidAddress(String),
 
+    #[error(
+        "the server does not support protocol {protocol}; make sure server and client run the same f2p version"
+    )]
+    IncompatibleProtocol { protocol: String },
+
     #[error("could not bind an enabled local listener: {0}")]
     LocalListenerBind(#[source] std::io::Error),
 }

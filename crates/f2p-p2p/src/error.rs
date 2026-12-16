@@ -42,6 +42,10 @@ pub enum Error {
     #[error("invalid protocol: {0}")]
     InvalidProtocol(String),
 
+    /// The peer does not speak any of the requested stream protocols.
+    #[error("the peer does not support the requested protocol")]
+    UnsupportedProtocols,
+
     /// The AutoNATv2 server set is empty, every server in it is throttled,
     /// or AutoNAT has been closed.
     #[error("no peers for autonat v2")]

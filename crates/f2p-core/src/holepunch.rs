@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use f2p_config::Config;
 use f2p_proto::signal::{
-    MSG2_LEN, MSG3_LEN, NatEndpoint, NatInfoMessage, PortWindow, PunchReady, ServerReply,
+    MSG2_LEN, MSG3_LEN, NatEndpoint, NatInfoMessage, NatType, PortWindow, PunchReady, ServerReply,
 };
 use f2p_punch::{
     BOTH_EASY_SOCKETS, DEFAULT_STUN_SERVERS, MappedAddr, NatInfo, SocketArray, create_punch_socket,
@@ -158,6 +158,26 @@ where
     Ok(NatInfoMessage::decode(&bytes)?)
 }
 
+/// Reads the one-byte NAT type returned by the pre-query handler.
+pub async fn client_query_nat<S>(stream: &mut S) -> Result<NatType>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut reply = [0u8; 1];
+    tokio::time::timeout(CLIENT_INFO_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .map_err(|_| Error::Timeout("NAT query reply"))??;
+    NatType::from_byte(reply[0]).ok_or_else(|| Error::Protocol("invalid NAT type".into()))
+}
+
+/// Answers a NAT pre-query with the server's current NAT type.
+pub async fn server_send_nat<S>(stream: &mut S, nat: NatType) -> Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    write_signal(stream, &[nat as u8], "NAT query reply").await
+}
+
 pub async fn send_server_reply<S>(stream: &mut S, reply: &ServerReply) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -255,6 +275,18 @@ mod tests {
         assert_eq!(reply.token, [7u8; 16]);
         assert_eq!(reply.method, f2p_proto::signal::PunchMethod::SymToCone);
         assert!(!ready.error);
+    }
+
+    #[tokio::test]
+    async fn nat_query_round_trip_on_a_duplex_stream() {
+        let (mut client, mut server) = tokio::io::duplex(8);
+        let server_task = async {
+            server_send_nat(&mut server, NatType::SymmetricHard)
+                .await
+                .unwrap();
+        };
+        let (nat, ()) = tokio::join!(client_query_nat(&mut client), server_task);
+        assert_eq!(nat.unwrap(), NatType::SymmetricHard);
     }
 
     #[test]

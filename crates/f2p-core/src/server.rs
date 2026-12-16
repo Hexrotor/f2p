@@ -16,8 +16,8 @@ use f2p_proto::signal::{
     NatEndpoint, NatType, PunchMethod, PunchReady, ServerReply, determine_punch_method,
 };
 use f2p_proto::{
-    MessageType, control_protocol, data_protocol, data_zstd_protocol, read_message_limited,
-    signaling_protocol, write_message,
+    MessageType, control_protocol, data_protocol, data_zstd_protocol, nat_protocol,
+    read_message_limited, signaling_protocol, write_message,
 };
 use f2p_punch::{
     DirectEndpoint, MAX_PUNCH_DATAGRAMS, NatInfo, PUNCH_TIMEOUT, QuicConnection,
@@ -46,6 +46,7 @@ const SESSION_TAG: &str = "authenticated-client";
 const DATA_IDLE: Duration = Duration::from_secs(60);
 const NAT_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const NAT_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const NAT_QUERY_WAIT: Duration = Duration::from_secs(3);
 const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CHANNEL_DEPTH: usize = 16;
@@ -62,12 +63,14 @@ const MAX_FAILURE_ENTRIES: usize = 4096;
 struct NatCache {
     mapping: Mutex<Option<(NatInfo, tokio::time::Instant)>>,
     refresh: Notify,
+    known: Notify,
 }
 
 impl NatCache {
     fn update(&self, info: NatInfo, now: tokio::time::Instant) {
         *self.mapping.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((info, now + NAT_REFRESH_INTERVAL));
+        self.known.notify_waiters();
     }
 
     fn get(&self, now: tokio::time::Instant) -> Option<NatInfo> {
@@ -78,6 +81,22 @@ impl NatCache {
             self.refresh.notify_one();
         }
         Some(*info)
+    }
+
+    /// Wait up to `wait` for the first NAT detection; returns immediately once
+    /// a cached value exists.
+    async fn wait_known(&self, wait: Duration) -> Option<NatInfo> {
+        if let Some(info) = self.get(tokio::time::Instant::now()) {
+            return Some(info);
+        }
+        let notified = self.known.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(info) = self.get(tokio::time::Instant::now()) {
+            return Some(info);
+        }
+        let _ = tokio::time::timeout(wait, &mut notified).await;
+        self.get(tokio::time::Instant::now())
     }
 }
 
@@ -251,6 +270,8 @@ struct ServerContext {
     data_peers: Arc<Mutex<HashMap<f2p_net::PeerId, usize>>>,
     signaling_slots: Arc<Semaphore>,
     signaling_peers: Arc<Mutex<HashMap<f2p_net::PeerId, usize>>>,
+    nat_slots: Arc<Semaphore>,
+    nat_peers: Arc<Mutex<HashMap<f2p_net::PeerId, usize>>>,
     punch_slots: Arc<Semaphore>,
     active_punches: Arc<Mutex<HashSet<f2p_net::PeerId>>>,
     relayed_punches: Arc<Mutex<HashMap<f2p_net::PeerId, PunchRateWindow>>>,
@@ -391,6 +412,16 @@ impl ServerContext {
         )
     }
 
+    fn begin_nat_query(&self, peer: f2p_net::PeerId) -> crate::Result<PeerGuard> {
+        Self::begin_peer(
+            &self.nat_slots,
+            &self.nat_peers,
+            peer,
+            4,
+            "too many pending NAT queries",
+        )
+    }
+
     /// Relayed requests are not bound to a source address, so the claimed
     /// target is only as trustworthy as the peer. A small per-peer window
     /// covers client retries while making repeated sweeps costly; direct
@@ -437,6 +468,7 @@ pub struct Server {
     data_rx: mpsc::Receiver<f2p_net::InboundStream>,
     data_zstd_rx: mpsc::Receiver<f2p_net::InboundStream>,
     signaling_rx: mpsc::Receiver<f2p_net::InboundStream>,
+    nat_rx: mpsc::Receiver<f2p_net::InboundStream>,
     acceptors: Vec<JoinHandle<()>>,
     handlers: JoinSet<()>,
 }
@@ -455,37 +487,41 @@ impl Server {
         options: ServerOptions,
     ) -> crate::Result<Self> {
         let config = prepared.0;
-        let node = f2p_net::build_with(&config, &options.host).await?;
-        if let Some(relay) = &options.relay {
-            node.listen_on_relay(relay).await?;
-        }
+        let (node, listen_addrs) =
+            f2p_net::build_with_deferred_listen(&config, &options.host).await?;
         let registry = Arc::new(ServiceRegistry::from_server(&config.server));
         let stun_servers = holepunch::stun_servers(&config);
         let allow_private_punch = config.common.allow_private_punch_targets;
 
-        let control = node
-            .set_stream_handler(&control_protocol(&config.common.protocol))
-            .await?;
-        let data = node
-            .set_stream_handler(&data_protocol(&config.common.protocol))
-            .await?;
-        let data_zstd = node
-            .set_stream_handler(&data_zstd_protocol(&config.common.protocol))
-            .await?;
-        let signaling = node
-            .set_stream_handler(&signaling_protocol(&config.common.protocol))
-            .await?;
+        // Install every protocol handler before any listener becomes reachable
+        // so a client cannot connect and open a stream during startup.
+        let control = node.set_stream_handler(&control_protocol()).await?;
+        let data = node.set_stream_handler(&data_protocol()).await?;
+        let data_zstd = node.set_stream_handler(&data_zstd_protocol()).await?;
+        let signaling = node.set_stream_handler(&signaling_protocol()).await?;
+        let nat = node.set_stream_handler(&nat_protocol()).await?;
 
         let (control_tx, control_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (data_tx, data_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (zstd_tx, data_zstd_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (signaling_tx, signaling_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (nat_tx, nat_rx) = mpsc::channel(CHANNEL_DEPTH);
         let acceptors = vec![
             spawn_acceptor(control, control_tx, "control"),
             spawn_acceptor(data, data_tx, "data"),
             spawn_acceptor(data_zstd, zstd_tx, "data+zstd"),
             spawn_acceptor(signaling, signaling_tx, "holepunch"),
+            spawn_acceptor(nat, nat_tx, "nat"),
         ];
+
+        if let Some(relay) = &options.relay {
+            node.listen_on_relay(relay).await?;
+        }
+        for addr in &listen_addrs {
+            if let Err(error) = node.listen_on(addr).await {
+                tracing::warn!(%addr, %error, "listen address failed");
+            }
+        }
 
         let context = Arc::new(ServerContext {
             node,
@@ -507,6 +543,8 @@ impl Server {
             data_peers: Arc::new(Mutex::new(HashMap::new())),
             signaling_slots: Arc::new(Semaphore::new(16)),
             signaling_peers: Arc::new(Mutex::new(HashMap::new())),
+            nat_slots: Arc::new(Semaphore::new(16)),
+            nat_peers: Arc::new(Mutex::new(HashMap::new())),
             punch_slots: Arc::new(Semaphore::new(8)),
             active_punches: Arc::new(Mutex::new(HashSet::new())),
             relayed_punches: Arc::new(Mutex::new(HashMap::new())),
@@ -522,6 +560,7 @@ impl Server {
             data_rx,
             data_zstd_rx,
             signaling_rx,
+            nat_rx,
             acceptors,
             handlers,
         })
@@ -605,6 +644,31 @@ impl Server {
                                     tracing::error!(client = %client, %error, "Signaling failed");
                                 }
                             }
+                        }
+                    });
+                }
+                Some(inbound) = self.nat_rx.recv() => {
+                    let guard = match self.context.begin_nat_query(inbound.peer) {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            let client = f2p_net::short_peer_id(&inbound.peer);
+                            tracing::debug!(client = %client, %error, "rejecting a NAT query");
+                            continue;
+                        }
+                    };
+                    let context = self.context.clone();
+                    self.handlers.spawn(async move {
+                        let _guard = guard;
+                        let client = f2p_net::short_peer_id(&inbound.peer);
+                        let nat = context
+                            .nat
+                            .wait_known(NAT_QUERY_WAIT)
+                            .await
+                            .map_or(NatType::Unknown, |info| info.nat_type);
+                        tracing::debug!(client = %client, nat = ?nat, "NAT query");
+                        let mut stream = Box::new(inbound.stream.compat());
+                        if let Err(error) = holepunch::server_send_nat(&mut stream, nat).await {
+                            tracing::debug!(client = %client, %error, "NAT query reply failed");
                         }
                     });
                 }
@@ -1773,6 +1837,27 @@ mod tests {
         info.public_port = 5000;
         cache.update(info, due);
         assert_eq!(cache.get(due).unwrap().public_port, 5000);
+    }
+
+    #[tokio::test]
+    async fn nat_cache_wait_returns_once_detection_completes() {
+        let cache = Arc::new(NatCache::default());
+        assert!(cache.wait_known(Duration::from_millis(20)).await.is_none());
+        let waiter = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.wait_known(Duration::from_secs(1)).await })
+        };
+        tokio::task::yield_now().await;
+        cache.update(
+            NatInfo {
+                nat_type: NatType::Cone,
+                public_ip: Ipv4Addr::LOCALHOST,
+                public_port: 4000,
+            },
+            tokio::time::Instant::now(),
+        );
+        let info = waiter.await.unwrap().expect("detection result");
+        assert_eq!(info.nat_type, NatType::Cone);
     }
 
     #[test]

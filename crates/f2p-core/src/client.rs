@@ -6,7 +6,7 @@ use f2p_config::{Config, LocalServiceConfig};
 use f2p_proto::signal::{NatType, PortWindow};
 use f2p_proto::{
     DEFAULT_TTL_MS, MessageType, UnifiedMessage, control_protocol, data_protocol,
-    data_zstd_protocol, read_message_limited, signaling_protocol, write_message,
+    data_zstd_protocol, nat_protocol, read_message_limited, signaling_protocol, write_message,
 };
 use f2p_punch::{
     DirectEndpoint, MAX_PUNCH_DATAGRAMS, NatInfo, PUNCH_TIMEOUT, QuicConnection, STREAM_CONTROL,
@@ -43,6 +43,7 @@ use crate::{
 const DATA_IDLE: Duration = Duration::from_secs(60);
 const DIRECT_WAIT: Duration = Duration::from_secs(15);
 const MAX_HOLE_PUNCH_ATTEMPTS: u32 = 3;
+const MAX_INCOMPATIBLE_ATTEMPTS: u32 = 3;
 const HOLE_PUNCH_RETRY_DELAY: Duration = Duration::from_secs(1);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -96,7 +97,6 @@ enum Transport {
     Libp2p {
         node: Box<f2p_net::Node>,
         server: f2p_net::PeerId,
-        base: String,
     },
     Direct {
         connection: Arc<QuicConnection>,
@@ -222,18 +222,24 @@ impl Client {
             );
             let direct_wait = wait_for_direct(&self.node, self.server, DIRECT_WAIT);
             tokio::pin!(direct_wait);
+            let mut direct_wait_done = false;
             let mut nat_probe = Box::pin(self.detect_nat());
             let mut nat_probe_pending = true;
+            let mut server_nat_probe = Box::pin(self.query_server_nat());
+            let mut server_nat_pending = true;
+            let mut direct_ready = false;
             loop {
                 tokio::select! {
+                    biased;
                     ready = &mut direct_wait => {
+                        direct_wait_done = true;
                         if ready {
-                            tracing::info!("Direct connection established via libp2p DCUtR");
-                            return self.connect_over_libp2p().await;
+                            direct_ready = true;
+                        } else {
+                            tracing::info!(
+                                "Direct connection upgrade timed out; attempting custom hole punch"
+                            );
                         }
-                        tracing::info!(
-                            "Direct connection upgrade timed out; attempting custom hole punch"
-                        );
                         break;
                     }
                     result = &mut nat_probe, if nat_probe_pending => {
@@ -252,7 +258,50 @@ impl Client {
                             }
                         }
                     }
+                    result = &mut server_nat_probe, if server_nat_pending => {
+                        server_nat_pending = false;
+                        match result {
+                            Some(nat) if nat.is_symmetric() => {
+                                tracing::info!(
+                                    nat = ?nat,
+                                    "Server NAT is symmetric; skipping libp2p DCUtR wait"
+                                );
+                                break;
+                            }
+                            Some(nat) => {
+                                tracing::debug!(nat = ?nat, "Server NAT type");
+                            }
+                            None => {}
+                        }
+                    }
                 }
+            }
+            if !direct_ready && nat_probe_pending {
+                if direct_wait_done {
+                    if let Err(error) = nat_probe.as_mut().await {
+                        tracing::debug!(%error, "NAT detection failed during DCUtR wait");
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        ready = &mut direct_wait => {
+                            if ready {
+                                direct_ready = true;
+                            }
+                        }
+                        result = &mut nat_probe => {
+                            if let Err(error) = result {
+                                tracing::debug!(%error, "NAT detection failed during DCUtR wait");
+                            }
+                        }
+                    }
+                }
+            }
+            drop(nat_probe);
+            drop(server_nat_probe);
+            if direct_ready || self.node.is_connected(self.server).await.unwrap_or(false) {
+                tracing::info!("Direct connection established via libp2p DCUtR");
+                return self.connect_over_libp2p().await;
             }
             let mut last_error = None;
             for attempt in 1..=MAX_HOLE_PUNCH_ATTEMPTS {
@@ -264,14 +313,18 @@ impl Client {
                 match self.punch_and_connect().await {
                     Ok(direct) => return self.session_over_direct(direct).await,
                     Err(error) => {
+                        if matches!(error, Error::IncompatibleProtocol { .. }) {
+                            return Err(error);
+                        }
                         tracing::warn!(attempt, %error, "Hole punch attempt failed");
                         last_error = Some(error);
                     }
                 }
                 if attempt < MAX_HOLE_PUNCH_ATTEMPTS {
                     tokio::time::sleep(HOLE_PUNCH_RETRY_DELAY).await;
-                    if !self.node.is_connected(self.server).await.unwrap_or(false) {
-                        break;
+                    if self.node.is_connected(self.server).await.unwrap_or(false) {
+                        tracing::info!("Direct connection established via libp2p DCUtR");
+                        return self.connect_over_libp2p().await;
                     }
                     if !self
                         .node
@@ -279,8 +332,7 @@ impl Client {
                         .await
                         .unwrap_or(true)
                     {
-                        tracing::info!("Direct connection established via libp2p DCUtR");
-                        return self.connect_over_libp2p().await;
+                        break;
                     }
                 }
             }
@@ -293,15 +345,17 @@ impl Client {
     }
 
     async fn connect_over_libp2p(&self) -> crate::Result<Session> {
+        let protocol = control_protocol();
         let stream = self
             .node
             .new_stream_with(
                 self.server,
-                &control_protocol(&self.config.common.protocol),
+                &protocol,
                 f2p_net::RelayPolicy::Direct,
                 CONTROL_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|error| protocol_open_error(&protocol, error))?;
         let remote_addr = stream.conn_info().await.ok().flatten().map(|info| {
             let address = f2p_net::short_multiaddr(&info.remote_addr);
             let suffix = format!("/p2p/{}", f2p_net::short_peer_id(&self.server));
@@ -320,7 +374,6 @@ impl Client {
             transport: Transport::Libp2p {
                 node: Box::new(self.node.clone()),
                 server: self.server,
-                base: self.config.common.protocol.clone(),
             },
             server: self.server,
             compression: Arc::new(compression),
@@ -477,15 +530,17 @@ impl Client {
             }
         }
 
+        let protocol = signaling_protocol();
         let signaling = self
             .node
             .new_stream_with(
                 self.server,
-                &signaling_protocol(&self.config.common.protocol),
+                &protocol,
                 f2p_net::RelayPolicy::Any,
                 SIGNAL_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|error| protocol_open_error(&protocol, error))?;
         let mut signaling = Box::new(signaling.compat()) as BoxedStream;
         let transaction: u32 = rand::random();
         let (reply, _ready) =
@@ -632,6 +687,34 @@ impl Client {
         Ok(info)
     }
 
+    async fn query_server_nat(&self) -> Option<NatType> {
+        let protocol = nat_protocol();
+        let stream = match self
+            .node
+            .new_stream_with(
+                self.server,
+                &protocol,
+                f2p_net::RelayPolicy::Any,
+                holepunch::CLIENT_INFO_TIMEOUT,
+            )
+            .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::debug!(%error, "NAT query stream failed");
+                return None;
+            }
+        };
+        let mut stream = Box::new(stream.compat());
+        match holepunch::client_query_nat(&mut stream).await {
+            Ok(nat) => Some(nat),
+            Err(error) => {
+                tracing::debug!(%error, "NAT query reply failed");
+                None
+            }
+        }
+    }
+
     fn stun_servers(&self) -> Vec<String> {
         holepunch::stun_servers(&self.config)
     }
@@ -640,12 +723,14 @@ impl Client {
     /// session ends. Runs until [`Client::cancel`] is called, or returns an
     /// error for a configuration or input failure that retrying cannot fix:
     /// rejected configured credentials, service verification failure, a
-    /// cancelled or unreadable password prompt, an invalid server address, or
-    /// a local listener that failed to bind.
+    /// cancelled or unreadable password prompt, an invalid server address, a
+    /// local listener that failed to bind, or a protocol mismatch that persists
+    /// across retries.
     pub async fn run(self) -> crate::Result<()> {
         let current: CurrentSession = Arc::new(Mutex::new(None));
         let mut listeners: Option<Vec<JoinHandle<()>>> = None;
         let mut backoff = INITIAL_BACKOFF;
+        let mut incompatible_attempts = 0u32;
         tracing::info!("Starting connection manager");
         loop {
             let mut delay = INITIAL_BACKOFF;
@@ -664,6 +749,7 @@ impl Client {
             match attempt {
                 Ok(session) => {
                     backoff = INITIAL_BACKOFF;
+                    incompatible_attempts = 0;
                     let transport = session.transport_label();
                     let session = Arc::new(session);
                     *current.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
@@ -729,8 +815,16 @@ impl Client {
                     // Only interactive users can correct a rejected password on retry.
                     let rejected = matches!(&error, Error::Authentication(_))
                         && self.configured_password().is_some();
+                    if matches!(&error, Error::IncompatibleProtocol { .. }) {
+                        incompatible_attempts += 1;
+                    } else {
+                        incompatible_attempts = 0;
+                    }
+                    let incompatible = matches!(&error, Error::IncompatibleProtocol { .. })
+                        && incompatible_attempts >= MAX_INCOMPATIBLE_ATTEMPTS;
                     let server = f2p_net::short_peer_id(&self.server);
                     if rejected
+                        || incompatible
                         || matches!(
                             &error,
                             Error::Service { .. }
@@ -932,11 +1026,11 @@ impl Session {
             .unwrap_or(false);
 
         let raw: BoxedStream = match &self.transport {
-            Transport::Libp2p { node, server, base } => {
+            Transport::Libp2p { node, server } => {
                 let protocol_id = if compress {
-                    data_zstd_protocol(base)
+                    data_zstd_protocol()
                 } else {
-                    data_protocol(base)
+                    data_protocol()
                 };
                 let stream = node
                     .new_stream_with(
@@ -1126,6 +1220,15 @@ fn spawn_tcp_listener(
     })
 }
 
+fn protocol_open_error(protocol: &str, error: f2p_net::P2pError) -> Error {
+    match error {
+        f2p_net::P2pError::UnsupportedProtocols => Error::IncompatibleProtocol {
+            protocol: protocol.to_string(),
+        },
+        error => Error::Host(error),
+    }
+}
+
 async fn wait_for_direct(node: &f2p_net::Node, peer: f2p_net::PeerId, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1144,6 +1247,14 @@ async fn wait_for_direct(node: &f2p_net::Node, peer: f2p_net::PeerId, timeout: D
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    #[test]
+    fn protocol_mismatch_reports_the_protocol_name() {
+        let protocol = control_protocol();
+        let error = protocol_open_error(&protocol, f2p_net::P2pError::UnsupportedProtocols);
+        assert!(matches!(error, Error::IncompatibleProtocol { .. }));
+        assert!(error.to_string().contains(protocol.as_str()));
+    }
 
     #[tokio::test]
     async fn any_failed_listener_bind_is_fatal() {

@@ -267,6 +267,9 @@ impl ConnectionHandler for Handler {
                 if let Some(reply) = self.in_flight.take() {
                     reply.send(Err(match error {
                         libp2p::swarm::StreamUpgradeError::Timeout => Error::Timeout,
+                        libp2p::swarm::StreamUpgradeError::NegotiationFailed => {
+                            Error::UnsupportedProtocols
+                        }
                         other => Error::Transport(crate::redact_peer_addrs(&other.to_string())),
                     }));
                 }

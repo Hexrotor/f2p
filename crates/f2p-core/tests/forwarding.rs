@@ -20,8 +20,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const PROTOCOL: &str = "f2p-forward/0.2.0";
-
 fn private_host(bootstrap: Vec<PeerInfo>) -> HostOptions {
     HostOptions {
         bootstrap,
@@ -91,7 +89,6 @@ async fn password_pair(
     tokio::task::JoinHandle<f2p_core::Result<()>>,
 ) {
     let common = CommonConfig {
-        protocol: PROTOCOL.into(),
         listen: vec!["/ip4/127.0.0.1/tcp/0".into()],
         ..CommonConfig::default()
     };
@@ -247,7 +244,6 @@ async fn forward_echo(shared: bool) {
             ],
         },
         common: CommonConfig {
-            protocol: PROTOCOL.into(),
             listen: vec!["/ip4/127.0.0.1/tcp/0".into()],
             ..CommonConfig::default()
         },
@@ -291,7 +287,6 @@ async fn forward_echo(shared: bool) {
             ],
         },
         common: CommonConfig {
-            protocol: PROTOCOL.into(),
             listen: vec!["/ip4/127.0.0.1/tcp/0".into()],
             ..CommonConfig::default()
         },
