@@ -220,11 +220,40 @@ impl Client {
             tracing::info!(
                 "Connection is relay-only, waiting for libp2p direct connection upgrade..."
             );
-            if wait_for_direct(&self.node, self.server, DIRECT_WAIT).await {
-                tracing::info!("Direct connection established via libp2p DCUtR");
-                return self.connect_over_libp2p().await;
+            let direct_wait = wait_for_direct(&self.node, self.server, DIRECT_WAIT);
+            tokio::pin!(direct_wait);
+            let mut nat_probe = Box::pin(self.detect_nat());
+            let mut nat_probe_pending = true;
+            loop {
+                tokio::select! {
+                    ready = &mut direct_wait => {
+                        if ready {
+                            tracing::info!("Direct connection established via libp2p DCUtR");
+                            return self.connect_over_libp2p().await;
+                        }
+                        tracing::info!(
+                            "Direct connection upgrade timed out; attempting custom hole punch"
+                        );
+                        break;
+                    }
+                    result = &mut nat_probe, if nat_probe_pending => {
+                        nat_probe_pending = false;
+                        match result {
+                            Ok(info) if info.nat_type.is_symmetric() => {
+                                tracing::info!(
+                                    nat = ?info.nat_type,
+                                    "Symmetric NAT detected; skipping libp2p DCUtR wait"
+                                );
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::debug!(%error, "NAT detection failed during DCUtR wait");
+                            }
+                        }
+                    }
+                }
             }
-            tracing::info!("Direct connection upgrade timed out; attempting custom hole punch");
             let mut last_error = None;
             for attempt in 1..=MAX_HOLE_PUNCH_ATTEMPTS {
                 tracing::info!(
