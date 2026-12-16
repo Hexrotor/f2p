@@ -24,9 +24,12 @@ use crate::{
 /// treated as abandoned. Circuit upgrades normally complete within a second.
 const PENDING_RELAY_LIMIT_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn purge_pending_relay_limits(queue: &mut Vec<super::state::PendingRelayLimit>) {
+fn purge_pending_relay_limits(state: &mut State) {
     let now = tokio::time::Instant::now();
-    queue.retain(|entry| now.duration_since(entry.at) < PENDING_RELAY_LIMIT_TTL);
+    state.pending_relay_limits.retain(|_, queue| {
+        queue.retain(|entry| now.duration_since(entry.at) < PENDING_RELAY_LIMIT_TTL);
+        !queue.is_empty()
+    });
 }
 
 /// Attach a relay-negotiated limit to the circuit connection it belongs to.
@@ -48,6 +51,8 @@ fn pair_relay_limit(
     direction: crate::conn_info::ConnDirection,
     limit: Option<super::state::RelayLimit>,
 ) -> Option<libp2p::swarm::ConnectionId> {
+    purge_pending_relay_limits(state);
+    let key = (peer, direction);
     let existing = state
         .conns
         .iter()
@@ -55,17 +60,16 @@ fn pair_relay_limit(
         .map(|(id, _)| *id);
     match existing {
         Some(id) => {
+            // This circuit now owns the limit; drops any abandoned entry left
+            // by an earlier failed attempt for the same peer and direction.
+            state.pending_relay_limits.remove(&key);
             let record = state.conns.get_mut(&id).expect("looked up by id");
             record.limited = limit.is_some();
             record.limit = limit;
             Some(id)
         }
         None => {
-            let queue = state
-                .pending_relay_limits
-                .entry((peer, direction))
-                .or_default();
-            purge_pending_relay_limits(queue);
+            let queue = state.pending_relay_limits.entry(key).or_default();
             queue.push(super::state::PendingRelayLimit {
                 limit,
                 at: tokio::time::Instant::now(),
@@ -112,18 +116,13 @@ fn take_relay_limit(
     if !relayed {
         return None;
     }
+    purge_pending_relay_limits(state);
     let key = (peer, direction);
-    let queue = state.pending_relay_limits.get_mut(&key)?;
-    purge_pending_relay_limits(queue);
-    let limit = if queue.is_empty() {
-        None
-    } else {
-        Some(queue.remove(0).limit)
-    };
-    if queue.is_empty() {
-        state.pending_relay_limits.remove(&key);
-    }
-    limit
+    let queue = state.pending_relay_limits.remove(&key)?;
+    // A peer holds at most one relayed connection per direction, so the most
+    // recent limit belongs to the connection being established; older entries
+    // are leftovers from attempts that never completed.
+    queue.last().map(|entry| entry.limit)
 }
 
 pub(crate) fn handle_event(
@@ -131,6 +130,9 @@ pub(crate) fn handle_event(
     event: SwarmEvent<BehaviourEvent>,
     state: &mut State,
 ) {
+    if !state.pending_relay_limits.is_empty() {
+        purge_pending_relay_limits(state);
+    }
     match event {
         SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
             id,
@@ -335,17 +337,7 @@ pub(crate) fn handle_event(
             );
             // Drop the connection record first: connectedness is computed from
             // the live set, and the AutoNATv2 check below reads it.
-            let closed = state.conns.remove(&connection_id);
-            if let Some(record) = &closed
-                && record.relayed
-                && !state.conns.values().any(|other| {
-                    other.peer == peer_id && other.relayed && other.direction == record.direction
-                })
-            {
-                state
-                    .pending_relay_limits
-                    .remove(&(peer_id, record.direction));
-            }
+            state.conns.remove(&connection_id);
             if let Some(list) = state.peer_conns.get_mut(&peer_id) {
                 list.retain(|(id, _)| *id != connection_id);
                 if list.is_empty() {
@@ -400,17 +392,6 @@ pub(crate) fn handle_event(
                     error = %crate::redact_peer_addrs(&error.to_string()),
                     "direct connection attempt to relayed peer failed"
                 );
-            }
-            if let Some(p) = peer_id
-                && !state.conns.values().any(|record| {
-                    record.peer == p
-                        && record.relayed
-                        && record.direction == crate::conn_info::ConnDirection::Outbound
-                })
-            {
-                state
-                    .pending_relay_limits
-                    .remove(&(p, crate::conn_info::ConnDirection::Outbound));
             }
             // A failed dial adds backoff for the addresses it carried, unless
             // a connection to the peer succeeded in the meantime. The swarm
@@ -655,5 +636,59 @@ pub(crate) fn handle_event(
             tracing::debug!(?status, "relay server status changed");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn_info::ConnDirection;
+    use std::time::Duration;
+
+    fn limit(data_in_bytes: u64) -> Option<crate::node::RelayLimit> {
+        Some(crate::node::RelayLimit {
+            duration: Some(Duration::from_secs(60)),
+            data_in_bytes: Some(data_in_bytes),
+        })
+    }
+
+    #[test]
+    fn pending_relay_limits_take_the_newest_and_drop_leftovers() {
+        let mut state = State::for_test();
+        let peer = PeerId::random();
+        let direction = ConnDirection::Outbound;
+        assert!(pair_relay_limit(&mut state, peer, direction, limit(10)).is_none());
+        assert!(pair_relay_limit(&mut state, peer, direction, limit(20)).is_none());
+        let taken = take_relay_limit(&mut state, peer, direction, true).expect("parked limit");
+        assert_eq!(taken.unwrap().data_in_bytes, Some(20));
+        assert!(state.pending_relay_limits.is_empty());
+        assert!(take_relay_limit(&mut state, peer, direction, true).is_none());
+    }
+
+    #[test]
+    fn direct_connections_do_not_take_pending_relay_limits() {
+        let mut state = State::for_test();
+        let peer = PeerId::random();
+        let direction = ConnDirection::Inbound;
+        assert!(pair_relay_limit(&mut state, peer, direction, limit(5)).is_none());
+        assert!(take_relay_limit(&mut state, peer, direction, false).is_none());
+        assert!(!state.pending_relay_limits.is_empty());
+    }
+
+    #[test]
+    fn expired_pending_relay_limits_are_purged() {
+        let mut state = State::for_test();
+        let peer = PeerId::random();
+        let direction = ConnDirection::Outbound;
+        let old = tokio::time::Instant::now() - PENDING_RELAY_LIMIT_TTL - Duration::from_secs(1);
+        state.pending_relay_limits.insert(
+            (peer, direction),
+            vec![crate::node::state::PendingRelayLimit {
+                limit: limit(1),
+                at: old,
+            }],
+        );
+        purge_pending_relay_limits(&mut state);
+        assert!(state.pending_relay_limits.is_empty());
     }
 }
