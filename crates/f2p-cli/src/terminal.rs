@@ -4,10 +4,11 @@
 //! 16-color accents. Terminals with a non-UTF-8 locale get plain ASCII box
 //! characters instead; `NO_COLOR` removes the color codes, and `TERM=dumb`
 //! makes the wizard fall back to the line-based flow in main.rs. The same
-//! fallback applies when the terminal is too small for the dialog at startup
-//! or after a resize. On Windows the output code page is switched to UTF-8 and
-//! virtual-terminal processing is required, falling back to the line flow when
-//! either is unavailable.
+//! fallback applies when the terminal is too small for the dialog at startup;
+//! if it becomes too small during the wizard, the wizard pauses and waits for
+//! it to grow again while preserving state. On Windows the output code page is
+//! switched to UTF-8 and virtual-terminal processing is required, falling back
+//! to the line flow when either is unavailable.
 //!
 //! Raw terminal state is restored on normal exit, handled termination signals
 //! and panics. Dialog rows leave at least the final terminal column unused so
