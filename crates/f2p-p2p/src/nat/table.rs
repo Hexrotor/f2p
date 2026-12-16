@@ -215,18 +215,20 @@ impl Established {
     }
 }
 
-/// Timed mapping first, then a permanent one, then classify the result. Every
-/// caller — the synchronous `add_mapping`, the 20 s renewal, and rediscovery
-/// — goes through this function, which is what makes a renewal failure count
-/// toward the consecutive-failure counter like a first-time mapping.
+/// Timed mapping first, falling back to a permanent mapping for UPnP only,
+/// then classify the result. Every caller — the synchronous `add_mapping`, the
+/// 20 s renewal, and rediscovery — goes through this function, which is what
+/// makes a renewal failure count toward the consecutive-failure counter like a
+/// first-time mapping.
 async fn establish_on(device: &Device, protocol: &str, internal_port: u16) -> Established {
     const COMMENT: &str = "libp2p";
     let mut result = device
         .add_port_mapping(protocol, internal_port, COMMENT, MAPPING_DURATION)
         .await;
-    if result.is_err() {
-        // Some hardware does not support mappings with a timeout, so retry
-        // without one.
+    if result.is_err() && matches!(device, Device::Upnp(_)) {
+        // Some UPnP hardware does not support mappings with a timeout, so
+        // retry without one. NAT-PMP interprets lifetime 0 as delete, so it
+        // must never take this fallback.
         result = device
             .add_port_mapping(protocol, internal_port, COMMENT, Duration::ZERO)
             .await;

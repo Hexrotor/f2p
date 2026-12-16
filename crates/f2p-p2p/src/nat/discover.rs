@@ -11,8 +11,8 @@
 //! The "last" preference exists because UPnP discovery is deliberately
 //! ordered IGD1 before IGD2 so IGD2 devices come out of the list later, and
 //! later entries are the more upstream NAT. This module keeps that ordering:
-//! [UPnP, NAT-PMP] with NAT-PMP appended last, matching the two-goroutine
-//! collection where the UPnP channel is read first.
+//! [NAT-PMP, UPnP] with UPnP appended last, matching the two-goroutine
+//! collection where NAT-PMP normally arrives first.
 
 use std::net::IpAddr;
 
@@ -64,7 +64,7 @@ pub async fn discover_gateway() -> Option<Device> {
 /// The default gateway, used only by the multi-device selection.
 fn default_gateway() -> Option<IpAddr> {
     let gw = default_net::get_default_gateway().ok()?.ip_addr;
-    (!gw.is_unspecified()).then_some(gw)
+    (!gw.is_unspecified() && !gw.is_loopback()).then_some(gw)
 }
 
 /// The selection half of discovery, split out so it can be tested without
@@ -128,6 +128,7 @@ mod tests {
     fn default_gateway_is_not_unspecified() {
         if let Some(gw) = default_gateway() {
             assert!(!gw.is_unspecified());
+            assert!(!gw.is_loopback());
             let _ = Ipv4Addr::UNSPECIFIED;
         }
     }

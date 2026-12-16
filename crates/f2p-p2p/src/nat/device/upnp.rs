@@ -70,8 +70,8 @@ pub struct Upnp {
     /// The `igd-next` gateway. It is `Clone` and holds no connection, so a
     /// second handle is a second SOAP client.
     gateway: Arc<igd_next::Gateway>,
-    /// Internal port to the external port this backend last used for it.
-    ports: Arc<Mutex<HashMap<u16, u16>>>,
+    /// Protocol and internal port to the external port this backend last used.
+    ports: Arc<Mutex<HashMap<(String, u16), u16>>>,
     /// The address read once at discovery, cached before the background
     /// refresh starts.
     ext_addr: Option<IpAddr>,
@@ -165,9 +165,10 @@ impl Upnp {
         let map_proto = map_protocol(protocol)?;
         let timeout_seconds = timeout.as_secs() as u32;
         let local = SocketAddr::new(internal_ip, internal_port);
+        let key = (protocol.to_string(), internal_port);
 
         // First retry the external port used before.
-        let existing = { self.ports.lock().await.get(&internal_port).copied() };
+        let existing = { self.ports.lock().await.get(&key).copied() };
         if let Some(external_port) = existing.filter(|p| *p > 0) {
             let gw = self.gateway.clone();
             let desc = description.to_string();
@@ -192,7 +193,7 @@ impl Upnp {
             .await
             {
                 Ok(Ok(())) => {
-                    self.ports.lock().await.insert(internal_port, external_port);
+                    self.ports.lock().await.insert(key.clone(), external_port);
                     return Ok(external_port);
                 }
                 Ok(Err(e)) => last_err = e.to_string(),
@@ -209,7 +210,12 @@ impl Upnp {
         internal_port: u16,
     ) -> Result<(), MappingError> {
         let map_proto = map_protocol(protocol)?;
-        let external_port = { self.ports.lock().await.remove(&internal_port) };
+        let external_port = {
+            self.ports
+                .lock()
+                .await
+                .remove(&(protocol.to_string(), internal_port))
+        };
         let Some(external_port) = external_port.filter(|p| *p > 0) else {
             return Ok(());
         };

@@ -2,9 +2,9 @@
 //!
 //! The gateway is discovered through the routing table and the client is
 //! validated with one external-address call. Mappings are remembered per
-//! internal port the same way as the UPnP backend. One asymmetry is
-//! reproduced: `delete_port_mapping` only forgets the entry locally and never
-//! sends a packet, because a NAT-PMP mapping expires on its own and the
+//! protocol and internal port the same way as the UPnP backend. One asymmetry
+//! is reproduced: `delete_port_mapping` only forgets the entry locally and
+//! never sends a packet, because a NAT-PMP mapping expires on its own and the
 //! mapping duration is one minute.
 
 use std::collections::HashMap;
@@ -23,13 +23,19 @@ fn random_port() -> u16 {
     rand::rng().random_range(10_000..65_535u16)
 }
 
+/// NAT-PMP lifetime in seconds; zero means "delete" in RFC 6886, so a mapping
+/// request must never send it.
+fn lifetime_seconds(timeout: Duration) -> i32 {
+    timeout.as_secs().clamp(1, i32::MAX as u64) as i32
+}
+
 /// The NAT-PMP device.
 #[derive(Clone)]
 pub struct Pmp {
     client: Client,
     gateway: IpAddr,
-    /// Internal port to external port.
-    ports: Arc<Mutex<HashMap<u16, u16>>>,
+    /// Protocol and internal port to external port.
+    ports: Arc<Mutex<HashMap<(String, u16), u16>>>,
     /// Discovery reads the external address once to validate the client; that
     /// answer becomes the initial cached value.
     ext_addr: Option<IpAddr>,
@@ -87,9 +93,12 @@ impl Pmp {
         internal_port: u16,
         timeout: Duration,
     ) -> Result<u16, MappingError> {
-        let lifetime = timeout.as_secs() as i32;
+        // Lifetime 0 means delete in RFC 6886; never send it as a mapping
+        // request.
+        let lifetime = lifetime_seconds(timeout);
+        let key = (protocol.to_string(), internal_port);
         // First retry the external port used before.
-        let existing = { self.ports.lock().await.get(&internal_port).copied() };
+        let existing = { self.ports.lock().await.get(&key).copied() };
         if let Some(external_port) = existing.filter(|p| *p > 0) {
             let res = self
                 .client
@@ -100,8 +109,12 @@ impl Pmp {
                     lifetime,
                 )
                 .await;
-            if res.is_ok() {
-                return Ok(external_port);
+            if let Ok(result) = res
+                && result.mapped_external_port != 0
+            {
+                let mapped = result.mapped_external_port;
+                self.ports.lock().await.insert(key.clone(), mapped);
+                return Ok(mapped);
             }
         }
 
@@ -119,10 +132,12 @@ impl Pmp {
                 )
                 .await
             {
-                Ok(_) => {
-                    self.ports.lock().await.insert(internal_port, external_port);
-                    return Ok(external_port);
+                Ok(result) if result.mapped_external_port != 0 => {
+                    let mapped = result.mapped_external_port;
+                    self.ports.lock().await.insert(key.clone(), mapped);
+                    return Ok(mapped);
                 }
+                Ok(_) => last_err = "gateway returned mapped port 0".to_string(),
                 Err(e) => last_err = e.to_string(),
             }
         }
@@ -132,10 +147,13 @@ impl Pmp {
     /// Delete the mapping locally only.
     pub async fn delete_port_mapping(
         &self,
-        _protocol: &str,
+        protocol: &str,
         internal_port: u16,
     ) -> Result<(), MappingError> {
-        self.ports.lock().await.remove(&internal_port);
+        self.ports
+            .lock()
+            .await
+            .remove(&(protocol.to_string(), internal_port));
         Ok(())
     }
 }
@@ -152,7 +170,7 @@ impl Pmp {
 pub fn gateway_v4() -> Option<Ipv4Addr> {
     let gateway = default_net::get_default_gateway().ok()?;
     match gateway.ip_addr {
-        IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4),
         _ => None,
     }
 }
@@ -221,5 +239,30 @@ mod tests {
     fn pmp_client_is_the_shared_protocol_implementation() {
         // The backend must use the shared client, not a second copy.
         let _c: Client = Client::new(IpAddr::V4(Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
+    fn mapping_lifetime_is_never_zero() {
+        assert_eq!(lifetime_seconds(Duration::ZERO), 1);
+        assert_eq!(lifetime_seconds(Duration::from_millis(500)), 1);
+        assert_eq!(lifetime_seconds(Duration::from_secs(60)), 60);
+        assert_eq!(lifetime_seconds(Duration::from_secs(u64::MAX)), i32::MAX);
+    }
+
+    #[tokio::test]
+    async fn mapped_ports_are_tracked_per_protocol() {
+        let pmp = Pmp {
+            client: Client::new(IpAddr::V4(Ipv4Addr::LOCALHOST), None),
+            gateway: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ports: Arc::new(Mutex::new(HashMap::from([
+                (("tcp".to_string(), 4000), 41000),
+                (("udp".to_string(), 4000), 41001),
+            ]))),
+            ext_addr: None,
+        };
+        pmp.delete_port_mapping("tcp", 4000).await.unwrap();
+        let ports = pmp.ports.lock().await;
+        assert_eq!(ports.get(&("udp".to_string(), 4000)), Some(&41001));
+        assert!(!ports.contains_key(&("tcp".to_string(), 4000)));
     }
 }
